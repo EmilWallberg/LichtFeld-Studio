@@ -388,6 +388,8 @@ TEST(OutOfCoreEquivalenceContracts, LazyCatchupMicroOracle) {
         auto local_epochs = epochs;
         local_epochs[1].opacity_decay_rendered_only = rendered_only;
         // CPU float32 oracle: decay at 140 precedes that tick's Adam update.
+        float shn_global_step = params[2][0];
+        float shn_global_m = means[2][0], shn_global_v = variances[2][0];
         for (const auto& e : history) {
             if (e.step == 140 && !rendered_only)
                 expected[5][0] = logit(sigmoid(expected[5][0]) - .1f);
@@ -401,6 +403,15 @@ TEST(OutOfCoreEquivalenceContracts, LazyCatchupMicroOracle) {
                         v[g][j] *= e.beta2;
                         expected[g][j] -= rate[g] * (m[g][j] / bc1) / (std::sqrt(v[g][j] / bc2) + e.eps);
                     }
+                    if (g == 2) {
+                        shn_global_m *= e.beta1;
+                        shn_global_v *= e.beta2;
+                        const float t = static_cast<float>(e.step);
+                        const float global_bc1 = 1.f - std::pow(e.beta1, t);
+                        const float global_bc2 = 1.f - std::pow(e.beta2, t);
+                        shn_global_step -= rate[g] * (shn_global_m / global_bc1) /
+                                           (std::sqrt(shn_global_v / global_bc2) + e.eps);
+                    }
                 }
         }
         launch_ooc_lazy_catchup(p, history, local_epochs);
@@ -410,6 +421,10 @@ TEST(OutOfCoreEquivalenceContracts, LazyCatchupMicroOracle) {
             ASSERT_EQ(cudaMemcpy(actual.data(), dp[g], widths[g] * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
             for (size_t j = 0; j < widths[g]; ++j)
                 EXPECT_NEAR(actual[j], expected[g][j], 3e-6f) << "g=" << g << " cell=" << j;
+            if (g == 2) {
+                EXPECT_NEAR(actual[0], expected[g][0], 1e-5f);
+                EXPECT_GT(std::abs(actual[0] - shn_global_step), 1e-5f);
+            }
             EXPECT_EQ(p.param_step_count[g], int64_t(g + 3));
             cudaFree(dp[g]);
             cudaFree(dm[g]);
@@ -446,8 +461,8 @@ TEST(OutOfCoreEquivalenceContracts, ModeA_FullResidencyRelocation) {
             c.record_lr_step(e);
             ASSERT_TRUE(c.prepare_window(scene.cameras, step + 1, model, opt));
             for (auto t : lfs::training::AdamOptimizer::all_param_types()) {
-                opt.get_grad(t).fill_(0.f);
-                refopt.get_grad(t).fill_(0.f);
+                opt.get_grad(t).fill_(0.01f);
+                refopt.get_grad(t).fill_(0.01f);
             }
             opt.step(step + 1);
             refopt.step(step + 1);
@@ -497,8 +512,8 @@ TEST(OutOfCoreEquivalenceContracts, ModeB_PartialWorkingSetLazyCatchup) {
             ASSERT_TRUE(w) << w.error();
             EXPECT_LE(c.resident_blocks().size(), 4);
             for (auto t : lfs::training::AdamOptimizer::all_param_types()) {
-                opt.get_grad(t).fill_(0.f);
-                refopt.get_grad(t).fill_(0.f);
+                opt.get_grad(t).fill_(0.01f);
+                refopt.get_grad(t).fill_(0.01f);
             }
             opt.step(i + 1);
             refopt.step(i + 1);
@@ -521,13 +536,56 @@ TEST(OutOfCoreEquivalenceContracts, ModeB_PartialWorkingSetLazyCatchup) {
 
 TEST(OutOfCoreEquivalenceContracts, ModeD_CheckpointSaveTeardownResume) {
     const auto scene = make_scene();
-    auto run = [&](bool resume) {auto model=make_gpu_model(scene.gaussians);lfs::training::AdamConfig ac;ac.initial_capacity=kGaussianCount;lfs::training::AdamOptimizer opt(model,ac);OutOfCoreConfig cfg;cfg.enabled=true;cfg.block_capacity=kBlockCapacity;cfg.working_set_budget_blocks=4;auto c=std::make_unique<OutOfCoreCoordinator>(cfg);EXPECT_TRUE(c->initialize(model,opt));auto dir=checkpoint_path();
-        for(size_t i=0;i<4;++i){EXPECT_TRUE(c->prepare_window(std::span(scene.cameras).subspan(i,1),i+1,model,opt));if(resume&&i==1){EXPECT_TRUE(c->commit_all_resident(2,model,opt));EXPECT_TRUE(c->save_checkpoint(dir));c.reset();c=std::make_unique<OutOfCoreCoordinator>(cfg);EXPECT_TRUE(c->load_checkpoint(dir));}}
-        EXPECT_TRUE(c->export_full_model_to_gpu(4,model,opt));auto values=std::array{model.means().cpu().contiguous().to_vector(),model.sh0().cpu().contiguous().to_vector(),model.shN_canonical_cpu().to_vector(),model.scaling_raw().cpu().contiguous().to_vector(),model.rotation_raw().cpu().contiguous().to_vector(),model.opacity_raw().cpu().contiguous().to_vector()};size_t live=0;for(const auto& b:c->store().blocks)live+=b.live_count;auto state=std::tuple{c->store().global_step_,live};std::filesystem::remove_all(dir);return std::pair{std::move(values),state}; };
-    const auto a = run(false), b = run(true);
+    auto run = [&](bool resume) -> std::pair<std::array<std::vector<float>, 6>, std::tuple<int64_t, size_t>> {
+        auto model = make_gpu_model(scene.gaussians);
+        lfs::training::AdamConfig ac;
+        ac.initial_capacity = kGaussianCount;
+        lfs::training::AdamOptimizer opt(model, ac);
+        OutOfCoreConfig cfg;
+        cfg.enabled = true;
+        cfg.block_capacity = kBlockCapacity;
+        cfg.working_set_budget_blocks = 4;
+        auto c = std::make_unique<OutOfCoreCoordinator>(cfg);
+        EXPECT_TRUE(c->initialize(model, opt));
+        const auto dir = checkpoint_path();
+        for (size_t i = 0; i < 4; ++i) {
+            LrHistoryEntry e;
+            e.step = static_cast<int64_t>(i + 1);
+            e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = .001f;
+            c->record_lr_step(e);
+            auto window = c->prepare_window(std::span(scene.cameras).subspan(i, 1),
+                                            static_cast<int64_t>(i), model, opt);
+            EXPECT_TRUE(window) << window.error();
+            for (const auto type : lfs::training::AdamOptimizer::all_param_types())
+                opt.get_grad(type).fill_(.01f);
+            opt.step(static_cast<int64_t>(i + 1));
+            if (resume && i == 1) {
+                EXPECT_TRUE(c->commit_all_resident(2, model, opt));
+                EXPECT_TRUE(c->save_checkpoint(dir, "mode-d-snap"));
+                c.reset();
+                c = std::make_unique<OutOfCoreCoordinator>(cfg);
+                EXPECT_TRUE(c->load_checkpoint(dir, 2, "mode-d-snap"));
+            }
+        }
+        EXPECT_TRUE(c->export_full_model_to_gpu(4, model, opt));
+        auto values = std::array{model.means().cpu().contiguous().to_vector(),
+                                 model.sh0().cpu().contiguous().to_vector(),
+                                 model.shN_canonical_cpu().to_vector(),
+                                 model.scaling_raw().cpu().contiguous().to_vector(),
+                                 model.rotation_raw().cpu().contiguous().to_vector(),
+                                 model.opacity_raw().cpu().contiguous().to_vector()};
+        size_t live = 0;
+        for (const auto& b : c->store().blocks)
+            live += b.live_count;
+        auto state = std::tuple{c->store().global_step_, live};
+        std::filesystem::remove_all(dir);
+        return std::pair{std::move(values), state};
+    };
+    const auto uninterrupted = run(false);
+    const auto resumed = run(true);
     for (size_t g = 0; g < 6; ++g)
-        EXPECT_EQ(a.first[g], b.first[g]);
-    EXPECT_EQ(a.second, b.second);
+        EXPECT_EQ(uninterrupted.first[g], resumed.first[g]);
+    EXPECT_EQ(uninterrupted.second, resumed.second);
 }
 
 TEST(OutOfCoreEquivalenceContracts, OverBudgetVisibilityFixture) {
