@@ -749,6 +749,7 @@ set(POPSPA_TEST_FILES
 set(TEST_FILES
     test_splat_preview.cpp
     test_training_hook_context.cpp
+    test_ooc_equivalence_contracts.cpp
     licht_test_support.cpp
     test_assert_hardening.cpp
     test_cuda_error.cpp
@@ -1252,6 +1253,9 @@ list(APPEND TEST_SOURCES
 
 # Create test executable
 add_executable(lichtfeld_tests ${TEST_SOURCES})
+add_test(NAME lichtfeld.ooc_equivalence_contracts
+    COMMAND $<TARGET_FILE:lichtfeld_tests> --gtest_filter=OutOfCoreEquivalenceContracts.*)
+set_tests_properties(lichtfeld.ooc_equivalence_contracts PROPERTIES LABELS "gpu;ooc" TIMEOUT 120)
 
 # test_assert_hardening.cpp includes the generated ABI header directly. Ensure
 # the build-time tripwire has run before this target starts compiling.

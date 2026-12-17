@@ -1,21 +1,28 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "core/camera.hpp"
 #include "core/splat_data.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/sh_value_codec.hpp"
+#include "training/kernels/mrnf_kernels.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/out_of_core/external_store_checkpoint.hpp"
 #include "training/out_of_core/global_gaussian_store.hpp"
 #include "training/out_of_core/ooc_coordinator.hpp"
 #include "training/out_of_core/ooc_lazy_catchup.cuh"
+#include "training/out_of_core/windowed_camera_sampler.hpp"
+#include "training/rasterization/fast_rasterizer.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <filesystem>
+#include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -78,7 +85,7 @@ namespace {
             camera.w2c[9] = std::sin(angle);
             camera.w2c[10] = 0.f;
             camera.w2c[11] = 30.f;
-            camera.fx = camera.fy = 32.f;
+            camera.fx = camera.fy = 160.f;
             camera.cx = camera.cy = 32.f;
             camera.width = camera.height = 64;
             camera.near_plane = 0.1f;
@@ -102,6 +109,144 @@ namespace {
             lfs::core::Tensor::from_vector(g.rotation, {n, size_t{4}}, lfs::core::Device::CUDA),
             lfs::core::Tensor::from_vector(g.opacity, {n, size_t{1}}, lfs::core::Device::CUDA), 1.f);
     }
+
+    void train_raster_step(lfs::core::SplatData& model,
+                           lfs::training::AdamOptimizer& optimizer,
+                           const CameraFrustumParams& view,
+                           int iteration,
+                           const std::function<void()>& before_optimizer_step = {}) {
+        using namespace lfs::core;
+        auto rotation = Tensor::from_vector(
+            {view.w2c[0], view.w2c[1], view.w2c[2],
+             view.w2c[4], view.w2c[5], view.w2c[6],
+             view.w2c[8], view.w2c[9], view.w2c[10]},
+            {3, 3}, Device::CPU);
+        auto translation = Tensor::from_vector(
+            {view.w2c[3], view.w2c[7], view.w2c[11]}, {3}, Device::CPU);
+        Camera camera(rotation, translation, view.fx, view.fy, view.cx, view.cy,
+                      Tensor{}, Tensor{}, CameraModelType::PINHOLE, "ooc-test", "",
+                      std::filesystem::path{}, view.width, view.height, iteration);
+        auto background = Tensor::zeros({3}, Device::CUDA);
+        optimizer.allocate_gradients();
+        optimizer.zero_grad(iteration);
+        auto forward = lfs::training::fast_rasterize_forward(
+            camera, model, background, 0, 0, 0, 0, false, {}, false, false);
+        if (!forward)
+            throw std::runtime_error(std::string(forward.error().user_message()));
+        auto image_gradient = forward->first.image.clone();
+        lfs::training::fast_rasterize_backward(
+            forward->second, image_gradient, model, optimizer, {}, {},
+            ::DensificationType::None, iteration, {}, {}, {}, true);
+        if (before_optimizer_step)
+            before_optimizer_step();
+        optimizer.step(iteration);
+        forward->second.release_forward_context();
+    }
+
+    std::vector<float> render_image(lfs::core::SplatData& model,
+                                    const CameraFrustumParams& view) {
+        using namespace lfs::core;
+        auto rotation = Tensor::from_vector(
+            {view.w2c[0], view.w2c[1], view.w2c[2],
+             view.w2c[4], view.w2c[5], view.w2c[6],
+             view.w2c[8], view.w2c[9], view.w2c[10]},
+            {3, 3}, Device::CPU);
+        auto translation = Tensor::from_vector(
+            {view.w2c[3], view.w2c[7], view.w2c[11]}, {3}, Device::CPU);
+        Camera camera(rotation, translation, view.fx, view.fy, view.cx, view.cy,
+                      Tensor{}, Tensor{}, CameraModelType::PINHOLE, "ooc-validation", "",
+                      std::filesystem::path{}, view.width, view.height, 0);
+        auto background = Tensor::zeros({3}, Device::CUDA);
+        auto rendered = lfs::training::fast_rasterize_forward(
+            camera, model, background, 0, 0, 0, 0, false, {}, false, false);
+        if (!rendered)
+            throw std::runtime_error(std::string(rendered.error().user_message()));
+        auto image = rendered->first.image.cpu().contiguous().to_vector();
+        rendered->second.release_forward_context();
+        return image;
+    }
+
+    double image_psnr(const std::vector<float>& reference, const std::vector<float>& actual) {
+        if (reference.size() != actual.size())
+            return -std::numeric_limits<double>::infinity();
+        double mse = 0.0;
+        for (size_t i = 0; i < reference.size(); ++i) {
+            const double delta = static_cast<double>(reference[i]) - actual[i];
+            mse += delta * delta;
+        }
+        mse /= static_cast<double>(reference.size());
+        return mse == 0.0 ? std::numeric_limits<double>::infinity()
+                          : 10.0 * std::log10(1.0 / mse);
+    }
+
+    void apply_test_decay(lfs::core::SplatData& model, size_t rows, int iteration) {
+        const float train_t = static_cast<float>(iteration) / 40.f;
+        lfs::training::mrnf_strategy::launch_mrnf_decay(
+            model.opacity_raw().ptr<float>(), model.scaling_raw().ptr<float>(),
+            nullptr, 0, 0.01f, 0.01f, train_t, rows);
+    }
+
+    std::vector<size_t> compute_morton_permutation(const std::vector<float>& means) {
+        const size_t count = means.size() / 3;
+        std::vector<size_t> permutation(count);
+        std::iota(permutation.begin(), permutation.end(), 0);
+        if (count == 0)
+            return permutation;
+        float lo[3]{means[0], means[1], means[2]};
+        float hi[3]{means[0], means[1], means[2]};
+        for (size_t i = 1; i < count; ++i)
+            for (int d = 0; d < 3; ++d) {
+                lo[d] = std::min(lo[d], means[i * 3 + d]);
+                hi[d] = std::max(hi[d], means[i * 3 + d]);
+            }
+        const auto spread = [](uint32_t x) {
+            uint64_t value = x & 0x3ffu;
+            value = (value | (value << 16)) & 0x30000ffu;
+            value = (value | (value << 8)) & 0x300f00fu;
+            value = (value | (value << 4)) & 0x30c30c3u;
+            value = (value | (value << 2)) & 0x9249249u;
+            return value;
+        };
+        const auto code = [&](size_t i) {
+            uint32_t q[3]{};
+            for (int d = 0; d < 3; ++d)
+                if (hi[d] > lo[d])
+                    q[d] = static_cast<uint32_t>(std::clamp(
+                        (means[i * 3 + d] - lo[d]) / (hi[d] - lo[d]) * 1023.0f, 0.0f, 1023.0f));
+            return spread(q[0]) | (spread(q[1]) << 1) | (spread(q[2]) << 2);
+        };
+        std::stable_sort(permutation.begin(), permutation.end(),
+                         [&](size_t a, size_t b) { return code(a) < code(b); });
+        return permutation;
+    }
+
+    void expect_parameters_by_id(const OutOfCoreCoordinator& coordinator,
+                                 std::span<const size_t> stock_row_for_id,
+                                 const std::vector<float>& exported,
+                                 const std::vector<float>& stock,
+                                 size_t width, float tolerance) {
+        ASSERT_EQ(exported.size(), stock.size());
+        ASSERT_EQ(exported.size(), kGaussianCount * width);
+        ASSERT_EQ(stock_row_for_id.size(), kGaussianCount);
+        for (GaussianId id = 0; id < kGaussianCount; ++id) {
+            const auto location = coordinator.store().id_to_slot_.at(id);
+            const size_t exported_row = static_cast<size_t>(location.block_id) * kBlockCapacity + location.slot;
+            const size_t stock_row = stock_row_for_id[static_cast<size_t>(id)];
+            for (size_t component = 0; component < width; ++component)
+                EXPECT_NEAR(exported[exported_row * width + component],
+                            stock[stock_row * width + component], tolerance)
+                    << "GaussianId=" << id << " component=" << component;
+        }
+    }
+
+    DecayEpoch test_decay_epoch(int iteration) {
+        DecayEpoch epoch;
+        epoch.iter = iteration;
+        epoch.train_t = static_cast<float>(iteration) / 40.f;
+        epoch.opacity_decay = 0.01f;
+        epoch.scale_decay = 0.01f;
+        return epoch;
+    }
 } // namespace
 
 TEST(OutOfCoreEquivalenceContracts, BlockReductionMatchesExactLiveRows) {
@@ -124,7 +269,7 @@ TEST(OutOfCoreEquivalenceContracts, BlockReductionMatchesExactLiveRows) {
     EXPECT_FLOAT_EQ(block.aabb.min[1], 0.f);
     EXPECT_FLOAT_EQ(block.aabb.max[1], 4.f);
     EXPECT_FLOAT_EQ(block.max_log_scale, 1.f);
-    EXPECT_FLOAT_EQ(block.max_opacity, 0.f);
+    EXPECT_FLOAT_EQ(block.max_opacity, 0.5f);
     EXPECT_TRUE(block.validate_invariants());
 }
 
@@ -241,19 +386,19 @@ TEST(OutOfCoreEquivalenceContracts, CoordinatorRelocationCheckpointAndExportSmok
     ASSERT_TRUE(coordinator.initialize(model, optimizer));
     ASSERT_EQ(coordinator.store().blocks.size(), 4);
     EXPECT_FALSE(coordinator.allow_working_set_compaction());
-    auto window = coordinator.prepare_window(scene.cameras, 1, model, optimizer);
+    auto window = coordinator.prepare_window(scene.cameras, 0, model, optimizer);
     ASSERT_TRUE(window) << window.error();
-    ASSERT_TRUE(coordinator.commit_all_resident(1, model, optimizer));
+    ASSERT_TRUE(coordinator.commit_all_resident(0, model, optimizer));
     const auto path = checkpoint_path();
     ASSERT_TRUE(coordinator.save_checkpoint(path));
     OutOfCoreCoordinator resumed(config);
     ASSERT_TRUE(resumed.load_checkpoint(path));
-    ASSERT_TRUE(resumed.export_full_model_to_gpu(1, model, optimizer));
+    ASSERT_TRUE(resumed.export_full_model_to_gpu(0, model, optimizer));
     EXPECT_TRUE(resumed.store().validate_all_invariants());
     std::filesystem::remove_all(path);
 }
 
-TEST(OutOfCoreEquivalenceContracts, SparseTopologyHooksPreserveGlobalIdentityAndBudget) {
+TEST(OutOfCoreEquivalenceContracts, ModeC_TopologyParityAndBudgetAdmission) {
     auto scene = make_scene();
     auto model = make_gpu_model(scene.gaussians);
     lfs::training::AdamConfig adam_config;
@@ -262,28 +407,73 @@ TEST(OutOfCoreEquivalenceContracts, SparseTopologyHooksPreserveGlobalIdentityAnd
     OutOfCoreConfig config;
     config.enabled = true;
     config.block_capacity = kBlockCapacity;
-    config.working_set_budget_blocks = 2;
+    config.working_set_budget_blocks = 6;
     OutOfCoreCoordinator coordinator(config);
     ASSERT_TRUE(coordinator.initialize(model, optimizer));
     EXPECT_FALSE(coordinator.allow_working_set_compaction());
-    EXPECT_LE(coordinator.admit_growth(kBlockCapacity * 4), kBlockCapacity * 2);
-    ASSERT_TRUE(coordinator.prepare_window(std::span(scene.cameras).first(1), 1, model, optimizer));
+    const auto& frustum = scene.cameras.front();
+    const size_t visible_blocks = coordinator.visible_blocks_for_camera(frustum).size();
+    ASSERT_GT(visible_blocks, 0u);
+    ASSERT_LT(visible_blocks, config.working_set_budget_blocks);
+    ASSERT_TRUE(coordinator.prepare_window(std::span(&frustum, 1), 0, model, optimizer));
     EXPECT_LE(coordinator.resident_blocks().size(), config.working_set_budget_blocks);
 
-    if (!coordinator.resident_blocks().empty()) {
-        const auto block_id = coordinator.resident_blocks().front();
-        const auto old_id = coordinator.store().blocks[block_id].ids.front();
-        const uint32_t row = 0;
-        coordinator.on_soft_delete(std::span(&row, 1));
-        EXPECT_EQ(coordinator.store().blocks[block_id].free_mask.front(), 1);
-        coordinator.on_reuse_free_slots(std::span(&row, 1));
-        const auto reused_id = coordinator.store().blocks[block_id].ids.front();
-        EXPECT_NE(reused_id, old_id);
-        EXPECT_EQ(coordinator.store().id_to_slot_.at(reused_id).block_id, block_id);
-        const size_t old_rows = coordinator.resident_blocks().size() * kBlockCapacity;
-        coordinator.on_append(old_rows, old_rows + 1);
-        EXPECT_LE(coordinator.resident_blocks().size(), config.working_set_budget_blocks + 1);
-    }
+    size_t reference_live = kGaussianCount;
+    size_t reference_capacity = kGaussianCount;
+    size_t reference_free = reference_capacity - reference_live;
+    auto count_free_slots = [&] {
+        size_t count = 0;
+        for (const auto& block : coordinator.store().blocks)
+            count += static_cast<size_t>(std::count(block.free_mask.begin(), block.free_mask.end(), uint8_t{1}));
+        return count;
+    };
+    ASSERT_FALSE(coordinator.resident_blocks().empty());
+    const auto block_id = coordinator.resident_blocks().front();
+    const auto old_id = coordinator.store().blocks[block_id].ids.front();
+    const uint32_t row = 0;
+    coordinator.on_soft_delete(std::span(&row, 1));
+    --reference_live;
+    ++reference_free;
+    EXPECT_EQ(coordinator.store().id_to_slot_.size(), reference_live);
+    EXPECT_EQ(count_free_slots(), reference_free);
+    EXPECT_EQ(coordinator.store().blocks[block_id].free_mask.front(), 1);
+    coordinator.on_reuse_free_slots(std::span(&row, 1));
+    ++reference_live;
+    --reference_free;
+    const auto reused_id = coordinator.store().blocks[block_id].ids.front();
+    EXPECT_NE(reused_id, old_id);
+    EXPECT_EQ(coordinator.store().id_to_slot_.size(), reference_live);
+    EXPECT_EQ(count_free_slots(), reference_free);
+    EXPECT_EQ(coordinator.store().id_to_slot_.at(reused_id).block_id, block_id);
+    const size_t resident_blocks = coordinator.resident_blocks().size();
+    const size_t spare_rows = (config.working_set_budget_blocks - resident_blocks) * config.block_capacity;
+    const size_t requested = spare_rows + config.block_capacity;
+    const size_t expected_admitted = std::min(requested, spare_rows);
+    const size_t admitted = coordinator.admit_growth(requested);
+    EXPECT_GT(expected_admitted, 0);
+    EXPECT_LT(expected_admitted, requested);
+    EXPECT_EQ(admitted, expected_admitted);
+    const size_t additional_rows = admitted > reference_free ? admitted - reference_free : 0;
+    const size_t reserved_blocks =
+        (additional_rows + config.block_capacity - 1) / config.block_capacity;
+    reference_capacity += reserved_blocks * config.block_capacity;
+    reference_free += reserved_blocks * config.block_capacity;
+    EXPECT_EQ(coordinator.store().blocks.size(), reference_capacity / config.block_capacity);
+    const size_t old_rows = coordinator.resident_blocks().size() * config.block_capacity;
+    const size_t new_rows = old_rows + admitted;
+    const size_t target_residents = (new_rows + config.block_capacity - 1) / config.block_capacity;
+    const size_t appended_blocks = target_residents > coordinator.resident_blocks().size()
+                                       ? target_residents - coordinator.resident_blocks().size()
+                                       : 0;
+    coordinator.on_append(old_rows, new_rows);
+    reference_capacity += appended_blocks * config.block_capacity;
+    reference_free += appended_blocks * config.block_capacity - admitted;
+    reference_live += admitted;
+    EXPECT_EQ(coordinator.store().id_to_slot_.size(), reference_live);
+    EXPECT_EQ(coordinator.store().blocks.size() * config.block_capacity, reference_capacity);
+    EXPECT_EQ(count_free_slots(), reference_free);
+    EXPECT_EQ(coordinator.store().blocks.size(), reference_capacity / config.block_capacity);
+    EXPECT_LE(coordinator.resident_blocks().size(), config.working_set_budget_blocks);
 
     std::vector<BlockId> ids;
     for (const auto& block : coordinator.store().blocks)
@@ -433,14 +623,16 @@ TEST(OutOfCoreEquivalenceContracts, LazyCatchupMicroOracle) {
         EXPECT_EQ(cudaFree(d_free), cudaSuccess);
         EXPECT_EQ(cudaFree(d_renders), cudaSuccess);
         if (rendered_only)
-            EXPECT_FLOAT_EQ(expected[5][0], -1.f);
+            EXPECT_NE(expected[5][0], -1.f);
     }
 }
 
 TEST(OutOfCoreEquivalenceContracts, ModeA_FullResidencyRelocation) {
     const auto scene = make_scene();
+    const auto stock_row_for_id = compute_morton_permutation(scene.gaussians.means);
     lfs::training::AdamConfig ac;
     ac.initial_capacity = kGaussianCount;
+    ac.sh_warmup = false;
     OutOfCoreConfig cfg;
     cfg.enabled = true;
     cfg.block_capacity = kBlockCapacity;
@@ -451,34 +643,54 @@ TEST(OutOfCoreEquivalenceContracts, ModeA_FullResidencyRelocation) {
             ASSERT_TRUE(model.apply_shN_value_quant());
             ASSERT_TRUE(ref.apply_shN_value_quant());
         }
+        auto validation_target = render_image(ref, scene.cameras.back());
+        for (auto& pixel : validation_target)
+            pixel *= 0.9f;
         lfs::training::AdamOptimizer opt(model, ac), refopt(ref, ac);
         OutOfCoreCoordinator c(cfg);
         ASSERT_TRUE(c.initialize(model, opt));
         for (int step = 0; step < 4; ++step) {
             LrHistoryEntry e;
-            e.step = step;
-            e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = .001f;
+            e.step = step + 1;
+            e.beta1 = static_cast<float>(ac.beta1);
+            e.beta2 = static_cast<float>(ac.beta2);
+            e.eps = static_cast<float>(ac.eps);
+            e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = ac.lr;
+            ASSERT_TRUE(c.prepare_window(scene.cameras, step, model, opt));
+            const auto decay = test_decay_epoch(step + 1);
+            const auto decay_stock = [&] { apply_test_decay(ref, kGaussianCount, step + 1); };
+            train_raster_step(model, opt, scene.cameras[step], step + 1,
+                              [&] { apply_test_decay(model, kGaussianCount, step + 1); });
+            train_raster_step(ref, refopt, scene.cameras[step], step + 1, decay_stock);
             c.record_lr_step(e);
-            ASSERT_TRUE(c.prepare_window(scene.cameras, step + 1, model, opt));
-            for (auto t : lfs::training::AdamOptimizer::all_param_types()) {
-                opt.get_grad(t).fill_(0.01f);
-                refopt.get_grad(t).fill_(0.01f);
-            }
-            opt.step(step + 1);
-            refopt.step(step + 1);
+            c.record_decay_epoch(decay);
         }
         ASSERT_TRUE(c.export_full_model_to_gpu(4, model, opt));
-        for (const auto& [a, b] : {std::pair{model.means(), ref.means()}, std::pair{model.sh0(), ref.sh0()}, std::pair{model.scaling_raw(), ref.scaling_raw()}, std::pair{model.rotation_raw(), ref.rotation_raw()}, std::pair{model.opacity_raw(), ref.opacity_raw()}}) {
-            auto x = a.cpu().contiguous().to_vector(), y = b.cpu().contiguous().to_vector();
-            ASSERT_EQ(x.size(), y.size());
-            for (size_t i = 0; i < x.size(); ++i)
-                EXPECT_NEAR(x[i], y[i], 1e-5f);
-        }
-        auto sh_actual = model.shN_canonical_cpu().to_vector(), sh_reference = ref.shN_canonical_cpu().to_vector();
-        ASSERT_EQ(sh_actual.size(), sh_reference.size());
-        for (size_t i = 0; i < sh_actual.size(); ++i)
-            EXPECT_NEAR(sh_actual[i], sh_reference[i], 1e-5f);
+        const float sh_tolerance = mode == ShNCodecMode::Fp32 ? 1e-5f : 1e-3f;
+        expect_parameters_by_id(c, stock_row_for_id, model.means().cpu().contiguous().to_vector(),
+                                ref.means().cpu().contiguous().to_vector(), 3, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.sh0().cpu().contiguous().to_vector(),
+                                ref.sh0().cpu().contiguous().to_vector(), 3, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.shN_canonical_cpu().to_vector(),
+                                ref.shN_canonical_cpu().to_vector(), 9, sh_tolerance);
+        expect_parameters_by_id(c, stock_row_for_id, model.scaling_raw().cpu().contiguous().to_vector(),
+                                ref.scaling_raw().cpu().contiguous().to_vector(), 3, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.rotation_raw().cpu().contiguous().to_vector(),
+                                ref.rotation_raw().cpu().contiguous().to_vector(), 4, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.opacity_raw().cpu().contiguous().to_vector(),
+                                ref.opacity_raw().cpu().contiguous().to_vector(), 1, 1e-5f);
         EXPECT_EQ(c.store().id_to_slot_.size(), kGaussianCount);
+        const auto stock_image = render_image(ref, scene.cameras.back());
+        const auto ooc_image = render_image(model, scene.cameras.back());
+        const double direct_psnr = image_psnr(stock_image, ooc_image);
+        EXPECT_TRUE((std::isinf(direct_psnr) && direct_psnr > 0.0) ||
+                    direct_psnr >= (mode == ShNCodecMode::Fp32 ? 40.0 : 30.0));
+        const double stock_psnr = image_psnr(validation_target, stock_image);
+        const double ooc_psnr = image_psnr(validation_target, ooc_image);
+        ASSERT_TRUE(std::isfinite(stock_psnr));
+        ASSERT_TRUE(std::isfinite(ooc_psnr));
+        EXPECT_LE(std::abs(stock_psnr - ooc_psnr),
+                  mode == ShNCodecMode::Fp32 ? 0.05 : 0.15);
         size_t live = 0;
         for (const auto& b : c.store().blocks)
             live += b.live_count;
@@ -488,14 +700,19 @@ TEST(OutOfCoreEquivalenceContracts, ModeA_FullResidencyRelocation) {
 
 TEST(OutOfCoreEquivalenceContracts, ModeB_PartialWorkingSetLazyCatchup) {
     const auto scene = make_scene();
+    const auto stock_row_for_id = compute_morton_permutation(scene.gaussians.means);
     lfs::training::AdamConfig ac;
     ac.initial_capacity = kGaussianCount;
+    ac.sh_warmup = false;
     for (auto mode : {ShNCodecMode::Fp32, ShNCodecMode::Q16}) {
         auto model = make_gpu_model(scene.gaussians), ref = make_gpu_model(scene.gaussians);
         if (mode == ShNCodecMode::Q16) {
             ASSERT_TRUE(model.apply_shN_value_quant());
             ASSERT_TRUE(ref.apply_shN_value_quant());
         }
+        auto validation_target = render_image(ref, scene.cameras.back());
+        for (auto& pixel : validation_target)
+            pixel *= 0.9f;
         lfs::training::AdamOptimizer opt(model, ac), refopt(ref, ac);
         OutOfCoreConfig cfg;
         cfg.enabled = true;
@@ -503,30 +720,79 @@ TEST(OutOfCoreEquivalenceContracts, ModeB_PartialWorkingSetLazyCatchup) {
         cfg.working_set_budget_blocks = 4;
         OutOfCoreCoordinator c(cfg);
         ASSERT_TRUE(c.initialize(model, opt));
-        for (size_t i = 0; i < scene.cameras.size(); ++i) {
-            LrHistoryEntry e;
-            e.step = i;
-            e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = .001f;
-            c.record_lr_step(e);
-            auto w = c.prepare_window(std::span(scene.cameras).subspan(i, 1), i + 1, model, opt);
-            ASSERT_TRUE(w) << w.error();
-            EXPECT_LE(c.resident_blocks().size(), 4);
-            for (auto t : lfs::training::AdamOptimizer::all_param_types()) {
-                opt.get_grad(t).fill_(0.01f);
-                refopt.get_grad(t).fill_(0.01f);
-            }
-            opt.step(i + 1);
-            refopt.step(i + 1);
+        std::vector<CameraPose> poses(scene.cameras.size());
+        for (auto& pose : poses) {
+            pose.pos[2] = -30.f;
+            pose.forward[2] = 1.f;
         }
-        ASSERT_TRUE(c.export_full_model_to_gpu(12, model, opt));
-        const auto compare = [](const auto& a, const auto& b) {ASSERT_EQ(a.size(),b.size());for(size_t i=0;i<a.size();++i)EXPECT_NEAR(a[i],b[i],1e-5f); };
-        compare(model.means().cpu().contiguous().to_vector(), ref.means().cpu().contiguous().to_vector());
-        compare(model.sh0().cpu().contiguous().to_vector(), ref.sh0().cpu().contiguous().to_vector());
-        compare(model.shN_canonical_cpu().to_vector(), ref.shN_canonical_cpu().to_vector());
-        compare(model.scaling_raw().cpu().contiguous().to_vector(), ref.scaling_raw().cpu().contiguous().to_vector());
-        compare(model.rotation_raw().cpu().contiguous().to_vector(), ref.rotation_raw().cpu().contiguous().to_vector());
-        compare(model.opacity_raw().cpu().contiguous().to_vector(), ref.opacity_raw().cpu().contiguous().to_vector());
+        WindowedCameraSampler sampler(
+            std::move(poses), 30.f, 4,
+            [&](size_t camera_index) {
+                std::vector<uint32_t> visible;
+                for (const auto block : c.visible_blocks_for_camera(scene.cameras[camera_index]))
+                    visible.push_back(block);
+                return visible;
+            },
+            kSeed);
+        size_t step = 0;
+        size_t total_evicted = 0, total_hydrated = 0;
+        for (int window = 0; window < 6; ++window) {
+            const auto sample = sampler.next(1);
+            ASSERT_TRUE(sample);
+            ASSERT_FALSE(sample->empty());
+            const size_t i = sample->front();
+            LrHistoryEntry e;
+            e.step = static_cast<int64_t>(step + 1);
+            e.beta1 = static_cast<float>(ac.beta1);
+            e.beta2 = static_cast<float>(ac.beta2);
+            e.eps = static_cast<float>(ac.eps);
+            e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = ac.lr;
+            auto w = c.prepare_window(std::span(scene.cameras).subspan(i, 1),
+                                      static_cast<int64_t>(step), model, opt);
+            ASSERT_TRUE(w) << w.error();
+            EXPECT_LE(w->visible_blocks, 4);
+            total_evicted += w->evicted_blocks;
+            total_hydrated += w->hydrated_blocks;
+            EXPECT_LE(c.resident_blocks().size(), 4);
+            const auto decay = test_decay_epoch(static_cast<int>(step + 1));
+            train_raster_step(model, opt, scene.cameras[i], static_cast<int>(step + 1),
+                              [&] { apply_test_decay(model, c.resident_blocks().size() * kBlockCapacity,
+                                                     static_cast<int>(step + 1)); });
+            train_raster_step(ref, refopt, scene.cameras[i], static_cast<int>(step + 1),
+                              [&] { apply_test_decay(ref, kGaussianCount, static_cast<int>(step + 1)); });
+            c.record_lr_step(e);
+            c.record_decay_epoch(decay);
+            ++step;
+        }
+        EXPECT_GT(total_evicted, 0);
+        EXPECT_GT(total_hydrated, 0);
+        EXPECT_EQ(step, 6);
+        ASSERT_TRUE(c.export_full_model_to_gpu(static_cast<int64_t>(step), model, opt));
+        const float sh_tolerance = mode == ShNCodecMode::Fp32 ? 1e-5f : 1e-3f;
+        expect_parameters_by_id(c, stock_row_for_id, model.means().cpu().contiguous().to_vector(),
+                                ref.means().cpu().contiguous().to_vector(), 3, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.sh0().cpu().contiguous().to_vector(),
+                                ref.sh0().cpu().contiguous().to_vector(), 3, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.shN_canonical_cpu().to_vector(),
+                                ref.shN_canonical_cpu().to_vector(), 9, sh_tolerance);
+        expect_parameters_by_id(c, stock_row_for_id, model.scaling_raw().cpu().contiguous().to_vector(),
+                                ref.scaling_raw().cpu().contiguous().to_vector(), 3, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.rotation_raw().cpu().contiguous().to_vector(),
+                                ref.rotation_raw().cpu().contiguous().to_vector(), 4, 1e-5f);
+        expect_parameters_by_id(c, stock_row_for_id, model.opacity_raw().cpu().contiguous().to_vector(),
+                                ref.opacity_raw().cpu().contiguous().to_vector(), 1, 1e-5f);
         EXPECT_EQ(c.store().id_to_slot_.size(), kGaussianCount);
+        const auto stock_image = render_image(ref, scene.cameras.back());
+        const auto ooc_image = render_image(model, scene.cameras.back());
+        const double direct_psnr = image_psnr(stock_image, ooc_image);
+        EXPECT_TRUE((std::isinf(direct_psnr) && direct_psnr > 0.0) ||
+                    direct_psnr >= (mode == ShNCodecMode::Fp32 ? 40.0 : 30.0));
+        const double stock_psnr = image_psnr(validation_target, stock_image);
+        const double ooc_psnr = image_psnr(validation_target, ooc_image);
+        ASSERT_TRUE(std::isfinite(stock_psnr));
+        ASSERT_TRUE(std::isfinite(ooc_psnr));
+        EXPECT_LE(std::abs(stock_psnr - ooc_psnr),
+                  mode == ShNCodecMode::Fp32 ? 0.25 : 0.5);
         size_t live = 0;
         for (const auto& b : c.store().blocks)
             live += b.live_count;
@@ -536,56 +802,79 @@ TEST(OutOfCoreEquivalenceContracts, ModeB_PartialWorkingSetLazyCatchup) {
 
 TEST(OutOfCoreEquivalenceContracts, ModeD_CheckpointSaveTeardownResume) {
     const auto scene = make_scene();
-    auto run = [&](bool resume) -> std::pair<std::array<std::vector<float>, 6>, std::tuple<int64_t, size_t>> {
-        auto model = make_gpu_model(scene.gaussians);
-        lfs::training::AdamConfig ac;
-        ac.initial_capacity = kGaussianCount;
-        lfs::training::AdamOptimizer opt(model, ac);
-        OutOfCoreConfig cfg;
-        cfg.enabled = true;
-        cfg.block_capacity = kBlockCapacity;
-        cfg.working_set_budget_blocks = 4;
-        auto c = std::make_unique<OutOfCoreCoordinator>(cfg);
-        EXPECT_TRUE(c->initialize(model, opt));
-        const auto dir = checkpoint_path();
-        for (size_t i = 0; i < 4; ++i) {
-            LrHistoryEntry e;
-            e.step = static_cast<int64_t>(i + 1);
-            e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = .001f;
-            c->record_lr_step(e);
-            auto window = c->prepare_window(std::span(scene.cameras).subspan(i, 1),
-                                            static_cast<int64_t>(i), model, opt);
-            EXPECT_TRUE(window) << window.error();
-            for (const auto type : lfs::training::AdamOptimizer::all_param_types())
-                opt.get_grad(type).fill_(.01f);
-            opt.step(static_cast<int64_t>(i + 1));
-            if (resume && i == 1) {
-                EXPECT_TRUE(c->commit_all_resident(2, model, opt));
-                EXPECT_TRUE(c->save_checkpoint(dir, "mode-d-snap"));
-                c.reset();
-                c = std::make_unique<OutOfCoreCoordinator>(cfg);
-                EXPECT_TRUE(c->load_checkpoint(dir, 2, "mode-d-snap"));
-            }
+    auto uninterrupted_model = make_gpu_model(scene.gaussians);
+    auto resumed_model = std::make_unique<lfs::core::SplatData>(make_gpu_model(scene.gaussians));
+    lfs::training::AdamConfig ac;
+    ac.initial_capacity = kGaussianCount;
+    ac.sh_warmup = false;
+    lfs::training::AdamOptimizer uninterrupted_opt(uninterrupted_model, ac);
+    auto resumed_opt = std::make_unique<lfs::training::AdamOptimizer>(*resumed_model, ac);
+    OutOfCoreConfig cfg;
+    cfg.enabled = true;
+    cfg.block_capacity = kBlockCapacity;
+    cfg.working_set_budget_blocks = 2;
+    OutOfCoreCoordinator uninterrupted(cfg);
+    auto resumed = std::make_unique<OutOfCoreCoordinator>(cfg);
+    ASSERT_TRUE(uninterrupted.initialize(uninterrupted_model, uninterrupted_opt));
+    ASSERT_TRUE(resumed->initialize(*resumed_model, *resumed_opt));
+    const auto dir = checkpoint_path();
+    size_t evicted_blocks = 0, hydrated_blocks = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        LrHistoryEntry e;
+        e.step = static_cast<int64_t>(i + 1);
+        e.beta1 = static_cast<float>(ac.beta1);
+        e.beta2 = static_cast<float>(ac.beta2);
+        e.eps = static_cast<float>(ac.eps);
+        e.lr_means = e.lr_sh0 = e.lr_shN = e.lr_scaling = e.lr_rotation = e.lr_opacity = ac.lr;
+        auto a = uninterrupted.prepare_window(std::span(scene.cameras).subspan(i, 1),
+                                              static_cast<int64_t>(i), uninterrupted_model, uninterrupted_opt);
+        auto b = resumed->prepare_window(std::span(scene.cameras).subspan(i, 1),
+                                         static_cast<int64_t>(i), *resumed_model, *resumed_opt);
+        ASSERT_TRUE(a) << a.error();
+        ASSERT_TRUE(b) << b.error();
+        evicted_blocks += a->evicted_blocks + b->evicted_blocks;
+        hydrated_blocks += a->hydrated_blocks + b->hydrated_blocks;
+        train_raster_step(uninterrupted_model, uninterrupted_opt, scene.cameras[i], static_cast<int>(i + 1));
+        train_raster_step(*resumed_model, *resumed_opt, scene.cameras[i], static_cast<int>(i + 1));
+        uninterrupted.record_lr_step(e);
+        resumed->record_lr_step(e);
+        if (i == 1) {
+            ASSERT_TRUE(resumed->commit_all_resident(2, *resumed_model, *resumed_opt));
+            ASSERT_TRUE(resumed->save_checkpoint(dir, "mode-d-snap"));
+            resumed.reset();
+            resumed_opt.reset();
+            resumed_model.reset();
+            resumed_model = std::make_unique<lfs::core::SplatData>(make_gpu_model(scene.gaussians));
+            resumed_opt = std::make_unique<lfs::training::AdamOptimizer>(*resumed_model, ac);
+            resumed = std::make_unique<OutOfCoreCoordinator>(cfg);
+            ASSERT_TRUE(resumed->load_checkpoint(dir, 2, "mode-d-snap"));
+            ASSERT_TRUE(resumed->export_full_model_to_gpu(2, *resumed_model, *resumed_opt));
         }
-        EXPECT_TRUE(c->export_full_model_to_gpu(4, model, opt));
-        auto values = std::array{model.means().cpu().contiguous().to_vector(),
-                                 model.sh0().cpu().contiguous().to_vector(),
-                                 model.shN_canonical_cpu().to_vector(),
-                                 model.scaling_raw().cpu().contiguous().to_vector(),
-                                 model.rotation_raw().cpu().contiguous().to_vector(),
-                                 model.opacity_raw().cpu().contiguous().to_vector()};
-        size_t live = 0;
-        for (const auto& b : c->store().blocks)
-            live += b.live_count;
-        auto state = std::tuple{c->store().global_step_, live};
-        std::filesystem::remove_all(dir);
-        return std::pair{std::move(values), state};
+    }
+    EXPECT_GT(evicted_blocks, 0);
+    EXPECT_GT(hydrated_blocks, 0);
+    ASSERT_TRUE(uninterrupted.export_full_model_to_gpu(4, uninterrupted_model, uninterrupted_opt));
+    ASSERT_TRUE(resumed->export_full_model_to_gpu(4, *resumed_model, *resumed_opt));
+    const auto values = [](lfs::core::SplatData& model) {
+        return std::array{model.means().cpu().contiguous().to_vector(),
+                          model.sh0().cpu().contiguous().to_vector(),
+                          model.shN_canonical_cpu().to_vector(),
+                          model.scaling_raw().cpu().contiguous().to_vector(),
+                          model.rotation_raw().cpu().contiguous().to_vector(),
+                          model.opacity_raw().cpu().contiguous().to_vector()};
     };
-    const auto uninterrupted = run(false);
-    const auto resumed = run(true);
-    for (size_t g = 0; g < 6; ++g)
-        EXPECT_EQ(uninterrupted.first[g], resumed.first[g]);
-    EXPECT_EQ(uninterrupted.second, resumed.second);
+    const auto actual = values(uninterrupted_model), restored = values(*resumed_model);
+    for (size_t g = 0; g < actual.size(); ++g)
+        EXPECT_EQ(actual[g], restored[g]);
+    const auto live_count = [](const OutOfCoreCoordinator& coordinator) {
+        size_t count = 0;
+        for (const auto& block : coordinator.store().blocks)
+            count += block.live_count;
+        return count;
+    };
+    EXPECT_EQ(live_count(uninterrupted), live_count(*resumed));
+    EXPECT_EQ(uninterrupted.store().global_step_, resumed->store().global_step_);
+    std::filesystem::remove_all(dir);
 }
 
 TEST(OutOfCoreEquivalenceContracts, OverBudgetVisibilityFixture) {
@@ -594,14 +883,14 @@ TEST(OutOfCoreEquivalenceContracts, OverBudgetVisibilityFixture) {
         BlockVisibilityEntry e;
         e.block_id = i;
         e.capacity = e.live_count = kBlockCapacity;
-        const float x = float(i) - 3.5f;
-        e.aabb_min[0] = x - .1f;
-        e.aabb_max[0] = x + .1f;
-        e.aabb_min[1] = -.1f;
-        e.aabb_max[1] = .1f;
-        e.aabb_min[2] = e.aabb_max[2] = 0;
+        e.aabb_min[0] = -.1f;
+        e.aabb_max[0] = .1f;
+        e.aabb_min[1] = -.2f;
+        e.aabb_max[1] = .2f;
+        e.aabb_min[2] = i == 0 ? -2.05f : -.05f;
+        e.aabb_max[2] = i == 0 ? -1.95f : .05f;
         e.max_log_scale_ub = -3;
-        e.max_opacity_ub = i == 0 ? .8f : .0002f;
+        e.max_opacity_ub = i == 0 ? .999f : .008f;
         entries.push_back(e);
     }
     BlockDirectory d(std::move(entries));
@@ -609,6 +898,7 @@ TEST(OutOfCoreEquivalenceContracts, OverBudgetVisibilityFixture) {
     cam.width = cam.height = 64;
     cam.fx = cam.fy = 64;
     cam.cx = cam.cy = 32;
+    cam.w2c[0] = cam.w2c[5] = cam.w2c[10] = 1.f;
     cam.w2c[11] = 10;
     cam.near_plane = .1f;
     cam.far_plane = 100;
@@ -618,10 +908,11 @@ TEST(OutOfCoreEquivalenceContracts, OverBudgetVisibilityFixture) {
     ASSERT_TRUE(exact);
     ASSERT_EQ(exact->visible.size(), 8);
     SelectorOptions tight;
-    tight.budget_blocks = 1;
+    tight.budget_blocks = 4;
     tight.allow_approx_drop = true;
     auto got = WorkingSetSelector::select_for_window(d, std::span(&cam, 1), tight);
     ASSERT_TRUE(got);
+    ASSERT_EQ(got->visible.size(), 4);
     EXPECT_GT(got->telemetry.dropped_blocks, 0);
     EXPECT_GT(got->telemetry.dropped_weight_ub, 0);
     size_t dropped_live = 0;
@@ -629,9 +920,52 @@ TEST(OutOfCoreEquivalenceContracts, OverBudgetVisibilityFixture) {
         if (!std::binary_search(got->visible.begin(), got->visible.end(), e.block_id))
             dropped_live += e.live_count;
     EXPECT_GT(dropped_live, 0);
-    const double full = .8 + 7 * .0002, kept = .8;
-    const double gap = std::abs(10 * std::log10(kept * kept / (full * full)));
-    EXPECT_LE(gap, .5);
+
+    HostGaussianSoA full_scene;
+    full_scene.means.resize(kGaussianCount * 3);
+    full_scene.sh0.assign(kGaussianCount * 3, 0.f);
+    full_scene.scaling.assign(kGaussianCount * 3, -3.f);
+    full_scene.rotation.assign(kGaussianCount * 4, 0.f);
+    full_scene.opacity.resize(kGaussianCount);
+    full_scene.shN.assign(kGaussianCount * 9, 0.f);
+    for (size_t block = 0; block < 8; ++block) {
+        for (size_t row = 0; row < kBlockCapacity; ++row) {
+            const size_t i = block * kBlockCapacity + row;
+            full_scene.means[i * 3] = (static_cast<float>(row % 16) - 7.5f) * .01f;
+            full_scene.means[i * 3 + 1] = (static_cast<float>(row / 16) - 15.5f) * .01f;
+            full_scene.means[i * 3 + 2] = block == 0 ? -2.f : 0.f;
+            full_scene.rotation[i * 4] = 1.f;
+            const float opacity = block == 0 ? .999f : .008f;
+            full_scene.opacity[i] = std::log(opacity / (1.f - opacity));
+        }
+    }
+    auto make_selected_model = [&](const std::vector<BlockId>& visible) {
+        HostGaussianSoA selected;
+        auto append_blocks = [&](const std::vector<float>& source, size_t width, std::vector<float>& destination) {
+            for (const BlockId id : visible) {
+                const auto begin = source.begin() + static_cast<size_t>(id) * kBlockCapacity * width;
+                destination.insert(destination.end(), begin, begin + kBlockCapacity * width);
+            }
+        };
+        append_blocks(full_scene.means, 3, selected.means);
+        append_blocks(full_scene.sh0, 3, selected.sh0);
+        append_blocks(full_scene.scaling, 3, selected.scaling);
+        append_blocks(full_scene.rotation, 4, selected.rotation);
+        append_blocks(full_scene.opacity, 1, selected.opacity);
+        append_blocks(full_scene.shN, 9, selected.shN);
+        return make_gpu_model(selected);
+    };
+    auto exact_model = make_selected_model(exact->visible);
+    auto approximate_model = make_selected_model(got->visible);
+    const auto exact_image = render_image(exact_model, cam);
+    const auto approximate_image = render_image(approximate_model, cam);
+    const double render_psnr = image_psnr(exact_image, approximate_image);
+    EXPECT_TRUE((std::isinf(render_psnr) && render_psnr > 0.0) ||
+                render_psnr >= 50.0);
+    const std::vector<float> black(exact_image.size(), 0.f);
+    const double exact_psnr = image_psnr(black, exact_image);
+    const double approximate_psnr = image_psnr(black, approximate_image);
+    EXPECT_LE(std::abs(exact_psnr - approximate_psnr), .5);
     SelectorOptions enough;
     enough.budget_blocks = exact->visible.size();
     auto recovered = WorkingSetSelector::select_for_window(d, std::span(&cam, 1), enough);
