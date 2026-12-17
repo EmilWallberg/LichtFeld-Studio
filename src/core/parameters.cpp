@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
@@ -468,6 +468,24 @@ namespace lfs::core {
                     LOG_WARN("Ignoring oversize_split_fraction: MRNF no longer reserves growth for oversized splats");
                 }
                 read_registered_optimization_properties(json, params, skip_missing);
+                if (json.contains("out_of_core"))
+                    params.out_of_core = json.at("out_of_core").get<bool>();
+                if (json.contains("ooc_block_capacity"))
+                    params.ooc_block_capacity = json.at("ooc_block_capacity").get<size_t>();
+                if (json.contains("ooc_working_set_budget_blocks"))
+                    params.ooc_working_set_budget_blocks = json.at("ooc_working_set_budget_blocks").get<size_t>();
+                if (json.contains("ooc_camera_window_size"))
+                    params.ooc_camera_window_size = json.at("ooc_camera_window_size").get<size_t>();
+                if (json.contains("ooc_steps_per_window"))
+                    params.ooc_steps_per_window = json.at("ooc_steps_per_window").get<size_t>();
+                if (json.contains("ooc_fov_margin_rad"))
+                    params.ooc_fov_margin_rad = json.at("ooc_fov_margin_rad").get<float>();
+                if (json.contains("ooc_opacity_cull_threshold"))
+                    params.ooc_opacity_cull_threshold = json.at("ooc_opacity_cull_threshold").get<float>();
+                if (json.contains("ooc_allow_approx_drop"))
+                    params.ooc_allow_approx_drop = json.at("ooc_allow_approx_drop").get<bool>();
+                if (json.contains("ooc_checkpoint_dir"))
+                    params.ooc_checkpoint_dir = json.at("ooc_checkpoint_dir").get<std::string>();
                 if (json.contains("bg_mode")) {
                     params.bg_modulation = (params.bg_mode == BackgroundMode::Modulation);
                 }
@@ -989,6 +1007,15 @@ namespace lfs::core {
             }
 
             // Residue not represented by scalar registry properties.
+            opt_json["out_of_core"] = out_of_core;
+            opt_json["ooc_block_capacity"] = ooc_block_capacity;
+            opt_json["ooc_working_set_budget_blocks"] = ooc_working_set_budget_blocks;
+            opt_json["ooc_camera_window_size"] = ooc_camera_window_size;
+            opt_json["ooc_steps_per_window"] = ooc_steps_per_window;
+            opt_json["ooc_fov_margin_rad"] = ooc_fov_margin_rad;
+            opt_json["ooc_opacity_cull_threshold"] = ooc_opacity_cull_threshold;
+            opt_json["ooc_allow_approx_drop"] = ooc_allow_approx_drop;
+            opt_json["ooc_checkpoint_dir"] = ooc_checkpoint_dir;
             opt_json["image_count_scaler"] = image_count_scaler;
             opt_json["image_count_scaler_total"] = steps_scaler;
             opt_json["eval_steps"] = eval_steps;

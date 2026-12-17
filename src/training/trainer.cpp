@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
@@ -84,6 +84,7 @@
 #include "training/kernels/normal_consistency_loss.hpp"
 #include "training/kernels/normal_loss.hpp"
 #include "training/kernels/roi_weight_map.hpp"
+#include "training/strategies/mrnf.hpp"
 #include "training/training_setup.hpp"
 #include "training_cropbox_mask.hpp"
 
@@ -1324,6 +1325,11 @@ namespace lfs::training {
                                   "cleanup: sync callback stream");
         }
         callback_busy_ = false;
+
+        if (auto* mrnf = dynamic_cast<MRNF*>(strategy_.get()))
+            mrnf->set_topology_hook(nullptr);
+        ooc_camera_sampler_.reset();
+        ooc_coordinator_.reset();
 
         // Reset all components
         progress_.reset();
@@ -2567,6 +2573,8 @@ namespace lfs::training {
         if (!scheduled && !growth_due && !refine_cadence_due) {
             return;
         }
+        if (ooc_coordinator_)
+            return;
         const auto res = morton::apply_morton_reorder(
             model, &strategy_->get_optimizer(), nullptr,
             [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
@@ -4206,6 +4214,15 @@ namespace lfs::training {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
         }
+        if (params.optimization.out_of_core &&
+            lfs::core::param::canonical_strategy_name(params.optimization.strategy) !=
+                lfs::core::param::kStrategyMRNF) {
+            return std::unexpected("Out-of-core training requires the MRNF strategy");
+        }
+        if (params.optimization.out_of_core && params.temporal_training)
+            return std::unexpected("Out-of-core training does not support temporal mode");
+        if (params.optimization.out_of_core && params.optimization.enable_sparsity)
+            return std::unexpected("Out-of-core training does not support POPSpa");
         if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image) {
             if (params.optimization.bg_image_path.empty()) {
                 return std::unexpected(
@@ -4437,6 +4454,55 @@ namespace lfs::training {
             // Re-initialize strategy with new parameters
             strategy_->set_training_dataset(train_dataset_);
             strategy_->initialize(get_runtime_optimization_params());
+            ooc_coordinator_.reset();
+            ooc_camera_sampler_.reset();
+            ooc_needs_initial_window_ = false;
+            if (params_.optimization.out_of_core) {
+                auto* mrnf = dynamic_cast<MRNF*>(strategy_.get());
+                if (!mrnf)
+                    return std::unexpected("Out-of-core training requires the MRNF strategy");
+                ooc::OutOfCoreConfig config;
+                config.enabled = true;
+                config.block_capacity = params_.optimization.ooc_block_capacity;
+                config.working_set_budget_blocks = params_.optimization.ooc_working_set_budget_blocks;
+                config.max_window_cameras = params_.optimization.ooc_camera_window_size;
+                config.allow_approx_drop = params_.optimization.ooc_allow_approx_drop;
+                config.fov_margin_rad = params_.optimization.ooc_fov_margin_rad;
+                config.opacity_cull_threshold = params_.optimization.ooc_opacity_cull_threshold;
+                ooc_coordinator_ = std::make_unique<ooc::OutOfCoreCoordinator>(config);
+                mrnf->set_topology_hook(ooc_coordinator_.get());
+                auto row_views = mrnf->get_ooc_row_views();
+                if (auto initialized = ooc_coordinator_->initialize(
+                        splat, strategy_->get_optimizer(), &row_views);
+                    !initialized)
+                    return std::unexpected(initialized.error());
+                std::vector<ooc::CameraPose> camera_poses;
+                camera_poses.reserve(train_dataset_->size());
+                for (size_t i = 0; i < train_dataset_->size(); ++i) {
+                    const auto* camera = train_dataset_->get_camera(i);
+                    const auto position = camera->cam_position().cpu().contiguous().to_vector();
+                    ooc::CameraPose pose;
+                    std::copy_n(position.begin(), std::min<size_t>(3, position.size()), pose.pos);
+                    camera_poses.push_back(pose);
+                }
+                ooc_camera_sampler_ = std::make_unique<ooc::WindowedCameraSampler>(
+                    std::move(camera_poses), train_frame_scale_,
+                    params_.optimization.ooc_working_set_budget_blocks,
+                    [this](size_t index) {
+                        if (index >= train_dataset_->size())
+                            return std::vector<uint32_t>{};
+                        const auto* camera = train_dataset_->get_camera(index);
+                        ooc::CameraFrustumParams frustum;
+                        const auto transform = camera->world_view_transform().cpu().contiguous().to_vector();
+                        std::copy_n(transform.begin(), std::min<size_t>(12, transform.size()), frustum.w2c);
+                        std::tie(frustum.fx, frustum.fy, frustum.cx, frustum.cy) = camera->get_intrinsics();
+                        frustum.width = camera->camera_width();
+                        frustum.height = camera->camera_height();
+                        frustum.is_pinhole_compatible =
+                            camera->camera_model_type() == lfs::core::CameraModelType::PINHOLE;
+                        return ooc_coordinator_->visible_blocks_for_camera(frustum);
+                    });
+            }
             apply_frozen_ranges_to_optimizer(
                 splat,
                 strategy_->get_optimizer(),
@@ -6351,6 +6417,16 @@ namespace lfs::training {
             };
         const auto snapshot_uuid =
             prepared_project_snapshot_->snapshot_uuid();
+        std::filesystem::path ooc_snapshot_store;
+        if (ooc_coordinator_) {
+            const auto store_root = checkpoint_params.optimization.ooc_checkpoint_dir.empty()
+                                        ? checkpoint_params.dataset.output_path / "ooc_snapshots"
+                                        : lfs::core::utf8_to_path(checkpoint_params.optimization.ooc_checkpoint_dir);
+            ooc_snapshot_store = store_root / snapshot_uuid.to_string();
+            checkpoint_params.optimization.ooc_checkpoint_dir =
+                lfs::core::path_to_utf8(ooc_snapshot_store);
+        }
+
         if (chapters->snapshot_uuid !=
             snapshot_uuid) {
             LOG_ERROR(
@@ -6363,6 +6439,52 @@ namespace lfs::training {
                 "Prepared GPU/CPU snapshot UUID mismatch");
             clear_prepared_project_request();
             return;
+        }
+        if (ooc_coordinator_) {
+            auto* mrnf = dynamic_cast<MRNF*>(strategy_.get());
+            auto row_views = mrnf->get_ooc_row_views();
+            auto committed = ooc_coordinator_->commit_all_resident(
+                iteration, strategy_->get_model(), strategy_->get_optimizer(), &row_views,
+                training_stream_);
+            if (!committed) {
+                {
+                    std::lock_guard lock(project_snapshot_mutex_);
+                    fail_project_request_locked(
+                        prepared_project_request_id_,
+                        std::format("Failed to commit out-of-core rows for snapshot: {}", committed.error()));
+                }
+                clear_prepared_project_request();
+                LOG_ERROR("Cannot capture .licht snapshot: failed to commit out-of-core resident rows: {}",
+                          committed.error());
+                return;
+            }
+            {
+                std::error_code directory_error;
+                std::filesystem::create_directories(ooc_snapshot_store, directory_error);
+                if (directory_error) {
+                    const auto message = std::format("Cannot create OOC snapshot directory: {}",
+                                                     directory_error.message());
+                    std::lock_guard lock(project_snapshot_mutex_);
+                    fail_project_request_locked(prepared_project_request_id_, message);
+                    clear_prepared_project_request();
+                    LOG_ERROR("Cannot capture .licht snapshot: {}", message);
+                    return;
+                }
+                if (auto saved = ooc_coordinator_->save_checkpoint(
+                        ooc_snapshot_store, snapshot_uuid.to_string());
+                    !saved) {
+                    {
+                        std::lock_guard lock(project_snapshot_mutex_);
+                        fail_project_request_locked(
+                            prepared_project_request_id_,
+                            std::format("Failed to save out-of-core checkpoint: {}", saved.error()));
+                    }
+                    clear_prepared_project_request();
+                    LOG_ERROR("Cannot capture .licht snapshot: failed to save out-of-core checkpoint: {}",
+                              saved.error());
+                    return;
+                }
+            }
         }
         auto cpu_state =
             std::make_shared<ProjectSnapshotCpuState>();
@@ -11293,7 +11415,31 @@ namespace lfs::training {
                                     return std::move(advanced).error();
                                 popspa_completed_iteration_.store(iter, std::memory_order_release);
                             } else {
+                                if (ooc_coordinator_) {
+                                    const auto& adam = strategy_->get_optimizer();
+                                    const auto& config = adam.get_config();
+                                    ooc_coordinator_->record_lr_step(ooc::LrHistoryEntry{
+                                        .step = iter,
+                                        .lr_means = static_cast<float>(adam.get_param_lr(ParamType::Means)),
+                                        .lr_sh0 = static_cast<float>(adam.get_param_lr(ParamType::Sh0)),
+                                        .lr_shN = model.get_active_sh_degree() > 0 &&
+                                                          !(config.sh_warmup && iter <= 1000)
+                                                      ? static_cast<float>(adam.get_param_lr(ParamType::ShN))
+                                                      : 0.0f,
+                                        .lr_scaling = static_cast<float>(adam.get_param_lr(ParamType::Scaling)),
+                                        .lr_rotation = static_cast<float>(adam.get_param_lr(ParamType::Rotation)),
+                                        .lr_opacity = static_cast<float>(adam.get_param_lr(ParamType::Opacity)),
+                                        .beta1 = static_cast<float>(config.beta1),
+                                        .beta2 = static_cast<float>(config.beta2),
+                                        .eps = static_cast<float>(config.eps)});
+                                }
                                 strategy_->step(iter);
+                                if (ooc_coordinator_) {
+                                    if (auto* mrnf = dynamic_cast<MRNF*>(strategy_.get())) {
+                                        if (auto epoch = mrnf->consume_last_decay_epoch())
+                                            ooc_coordinator_->record_decay_epoch(*epoch);
+                                    }
+                                }
                                 enforce_model_flatness(
                                     model, step_params.max_flatness_ratio, training_stream_,
                                     step_flat_mask, planarity_gated_flatness);
@@ -12310,6 +12456,65 @@ namespace lfs::training {
                     break;
                 const int iter = static_cast<int>(next_iter);
                 lfs::core::Tensor::set_memory_pool_iteration(iter);
+                if (ooc_coordinator_ && ooc_camera_sampler_ &&
+                    (iter == 1 || ooc_needs_initial_window_ ||
+                     (static_cast<size_t>(iter - 1) %
+                      std::max<size_t>(1, params_.optimization.ooc_steps_per_window)) == 0)) {
+                    const auto camera_window =
+                        ooc_camera_sampler_->next(params_.optimization.ooc_camera_window_size);
+                    if (!camera_window) {
+                        append_terminal_error(lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::Unavailable,
+                            .domain = lfs::ErrorDomain::Training,
+                            .user_message = "Out-of-core camera sampler produced no window",
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                        break;
+                    }
+                    std::vector<ooc::CameraFrustumParams> frustums;
+                    frustums.reserve(camera_window->size());
+                    auto groups = std::make_shared<std::vector<std::vector<size_t>>>();
+                    groups->reserve(camera_window->size());
+                    for (const size_t index : *camera_window) {
+                        if (index >= train_dataset_->size())
+                            continue;
+                        const auto* camera = train_dataset_->get_camera(index);
+                        const auto transform = camera->world_view_transform().cpu().contiguous().to_vector();
+                        ooc::CameraFrustumParams frustum;
+                        std::copy_n(transform.begin(), std::min<size_t>(12, transform.size()), frustum.w2c);
+                        std::tie(frustum.fx, frustum.fy, frustum.cx, frustum.cy) = camera->get_intrinsics();
+                        frustum.width = camera->camera_width();
+                        frustum.height = camera->camera_height();
+                        frustum.is_pinhole_compatible =
+                            camera->camera_model_type() == lfs::core::CameraModelType::PINHOLE;
+                        frustums.push_back(frustum);
+                        groups->push_back({index});
+                    }
+                    auto* mrnf = dynamic_cast<MRNF*>(strategy_.get());
+                    auto row_views = mrnf->get_ooc_row_views();
+                    std::unique_lock render_lock(render_mutex_);
+                    std::unique_lock model_lock(model_access_mutex_);
+                    waitForModelReaders();
+                    auto prepared = ooc_coordinator_->prepare_window(
+                        frustums, std::max(0, iter - 1), strategy_->get_model(), strategy_->get_optimizer(),
+                        &row_views, training_stream_);
+                    if (!prepared) {
+                        append_terminal_error(lfs::make_error(lfs::ErrorInit{
+                            .code = prepared.error().starts_with("ResourceExhausted:")
+                                        ? lfs::ErrorCode::ResourceExhausted
+                                        : lfs::ErrorCode::Unavailable,
+                            .domain = lfs::ErrorDomain::Training,
+                            .user_message = "Failed to prepare out-of-core camera window.",
+                            .detail = prepared.error(),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                        break;
+                    }
+                    ooc_needs_initial_window_ = false;
+                    if (!camera_groups)
+                        train_dataloader->restart(InfiniteRandomSampler(
+                            std::move(groups), TRAINING_SAMPLER_SEED, 0));
+                }
                 // The regular-phase save consumes the initially reserved UUID.
                 // Reserve another outside the optimizer safe point for a CLI
                 // snapshot inside POPSpa. Its layout is prepared after this step,
@@ -12568,6 +12773,52 @@ namespace lfs::training {
             if (camera_groups)
                 LOG_INFO("Temporal optimizer committed {} steps from {} camera views",
                          committed_temporal_steps, committed_temporal_views);
+
+            if (ooc_coordinator_) {
+                auto* mrnf = dynamic_cast<MRNF*>(strategy_.get());
+                auto row_views = mrnf->get_ooc_row_views();
+                auto committed = ooc_coordinator_->commit_all_resident(
+                    current_iteration_.load(), strategy_->get_model(), strategy_->get_optimizer(),
+                    &row_views, training_stream_);
+                if (!committed) {
+                    append_terminal_error(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::Unavailable,
+                        .domain = lfs::ErrorDomain::Training,
+                        .user_message = "Failed to commit out-of-core resident rows.",
+                        .detail = committed.error(),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                } else {
+                    const auto final_store =
+                        params_.dataset.output_path / "ooc_store_final";
+                    if (auto saved = ooc_coordinator_->save_checkpoint(
+                            final_store, std::format("terminal-{}", current_iteration_.load()));
+                        !saved)
+                        append_terminal_error(lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::Unavailable,
+                            .domain = lfs::ErrorDomain::IO,
+                            .user_message = "Failed to save the out-of-core checkpoint.",
+                            .detail = saved.error(),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                }
+                if (!terminal_error) {
+                    std::unique_lock render_lock(render_mutex_);
+                    std::unique_lock model_lock(model_access_mutex_);
+                    waitForModelReaders();
+                    auto exported = ooc_coordinator_->export_full_model_to_gpu(
+                        current_iteration_.load(), strategy_->get_model(), strategy_->get_optimizer(),
+                        &row_views, training_stream_);
+                    if (!exported)
+                        append_terminal_error(lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::Unavailable,
+                            .domain = lfs::ErrorDomain::Training,
+                            .user_message = "Failed to materialize the full out-of-core model.",
+                            .detail = exported.error(),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                }
+            }
 
             // Evaluate the actual compacted model after all POPSpa boundaries,
             // even if eval_steps lists only the regular training horizon. This also
@@ -13617,6 +13868,32 @@ namespace lfs::training {
                 strategy_->remove_gaussians(*over);
                 syncTrainingSceneTopology(scene_, strategy_->get_model());
             }
+        }
+
+        if (ooc_coordinator_) {
+            auto* mrnf = dynamic_cast<MRNF*>(strategy_.get());
+            auto row_views = mrnf->get_ooc_row_views();
+            if (auto initialized = ooc_coordinator_->initialize(
+                    strategy_->get_model(), strategy_->get_optimizer(), &row_views);
+                !initialized)
+                return std::unexpected(std::format("Failed to initialize out-of-core state from checkpoint model: {}",
+                                                   initialized.error()));
+        }
+
+        if (ooc_coordinator_) {
+            if (params_.optimization.ooc_checkpoint_dir.empty())
+                return std::unexpected("Out-of-core checkpoint store directory is not bound");
+            const auto ooc_store_dir = lfs::core::utf8_to_path(
+                params_.optimization.ooc_checkpoint_dir);
+            if (!std::filesystem::exists(ooc_store_dir))
+                return std::unexpected(std::format("Out-of-core checkpoint store is missing: '{}'",
+                                                   params_.optimization.ooc_checkpoint_dir));
+            if (auto loaded = ooc_coordinator_->load_checkpoint(
+                    ooc_store_dir, static_cast<size_t>(*result),
+                    lfs::core::path_to_utf8(ooc_store_dir.filename()));
+                !loaded)
+                return std::unexpected(std::format("Failed to load out-of-core checkpoint: {}", loaded.error()));
+            ooc_needs_initial_window_ = true;
         }
 
         current_iteration_ = *result;

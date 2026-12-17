@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
@@ -71,6 +71,18 @@ namespace lfs::training {
                     throw std::runtime_error("MRNF index compaction count mismatch");
             }
             return indices;
+        }
+
+        void notify_rows(ooc::ITopologyHook* hook, const lfs::core::Tensor& rows,
+                         void (ooc::ITopologyHook::*notify)(std::span<const uint32_t>)) {
+            if (!hook || !rows.is_valid() || rows.numel() == 0)
+                return;
+            const auto indices = rows.cpu().contiguous().to(lfs::core::DataType::Int64).to_vector_int();
+            std::vector<uint32_t> gpu_rows;
+            gpu_rows.reserve(indices.size());
+            for (const auto row : indices)
+                gpu_rows.push_back(static_cast<uint32_t>(row));
+            (hook->*notify)(gpu_rows);
         }
 
         [[nodiscard]] lfs::core::Tensor squeeze_leading_ones(lfs::core::Tensor tensor) {
@@ -1219,6 +1231,20 @@ namespace lfs::training {
         publish_vram_attribution();
     }
 
+    ooc::MrnfRowViews MRNF::get_ooc_row_views() {
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (!topology_hook_ || !_ooc_frozen_mask.is_valid() || _ooc_frozen_mask.numel() != n)
+            _ooc_frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+        return {.blend_peak = &_blend_peak,
+                .renders = &_renders,
+                .frozen_mask = _ooc_frozen_mask.is_valid() ? &_ooc_frozen_mask : nullptr,
+                .free_mask = &_free_mask,
+                .densification_info = &_splat_data->_densification_info,
+                .blend_peak_scale = static_cast<float>(_blend_peak_scale),
+                .peak_half_life_steps = static_cast<float>(peak_half_life_steps()),
+                .peak_rows_on = peak_rows_on()};
+    }
+
     void MRNF::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
         flush_blend_peak_scale();
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
@@ -1310,7 +1336,10 @@ namespace lfs::training {
             active_mask = _free_mask.slice(0, 0, n).logical_not();
             prune_mask = prune_mask.logical_and(active_mask);
         }
-        prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
+        if (topology_hook_ && _ooc_frozen_mask.is_valid() && _ooc_frozen_mask.numel() == n)
+            prune_mask = prune_mask.logical_and(_ooc_frozen_mask.logical_not());
+        else
+            prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
         return prune_mask;
     }
 
@@ -1522,6 +1551,7 @@ namespace lfs::training {
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, indices);
+        notify_rows(topology_hook_, indices, &ooc::ITopologyHook::on_soft_delete);
     }
 
     lfs::core::Tensor MRNF::visibility_accumulator() const {
@@ -1702,7 +1732,10 @@ namespace lfs::training {
         if (_free_mask.is_valid() && n > 0) {
             active_mask = _free_mask.slice(0, 0, n).logical_not();
         }
-        lfs::core::Tensor trainable_mask = make_trainable_mask(*_splat_data, n, _splat_data->means().device());
+        lfs::core::Tensor trainable_mask =
+            topology_hook_ && _ooc_frozen_mask.is_valid() && _ooc_frozen_mask.numel() == n
+                ? _ooc_frozen_mask.logical_not()
+                : make_trainable_mask(*_splat_data, n, _splat_data->means().device());
         if (!refine_candidates.is_valid()) {
             refine_candidates = compute_refine_candidates();
         }
@@ -1969,7 +2002,8 @@ namespace lfs::training {
         const lfs::core::Tensor& split_indices, const size_t chunk_rows, const bool split_at_cap) {
         using namespace lfs::core;
         assert(split_indices.ndim() == 1 && split_indices.dtype() == DataType::Int64 && chunk_rows > 0);
-        const size_t K = split_indices.numel();
+        const size_t requested = split_indices.numel();
+        const size_t K = topology_hook_ ? std::min(requested, topology_hook_->admit_growth(requested)) : requested;
         const size_t sh_rest = _splat_data->max_sh_coeffs_rest();
         const bool use_shN = sh_rest > 0 &&
                              _splat_data->shN().is_valid() &&
@@ -2133,6 +2167,8 @@ namespace lfs::training {
     }
 
     void MRNF::compact_splats(const lfs::core::Tensor& keep_mask) {
+        if (topology_hook_ && !topology_hook_->allow_working_set_compaction())
+            return;
         LOG_TIMER("MRNF::compact_splats");
         using namespace lfs::core;
 
@@ -2433,7 +2469,10 @@ namespace lfs::training {
         _edge_view_scores_clean = false;
 
         remap_frozen_ranges_after_compaction(*_splat_data, valid_indices, old_size);
-        apply_frozen_ranges_to_optimizer(*_splat_data, *_optimizer);
+        if (topology_hook_ && _ooc_frozen_mask.is_valid())
+            _optimizer->set_frozen_mask(_ooc_frozen_mask);
+        else
+            apply_frozen_ranges_to_optimizer(*_splat_data, *_optimizer);
         ensure_mean_step_far_mask();
         sync_ray_depth();
     }
@@ -2447,7 +2486,9 @@ namespace lfs::training {
 
         auto seed = static_cast<uint64_t>(
             std::chrono::high_resolution_clock::now().time_since_epoch().count());
-        const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+        const auto frozen_mask = topology_hook_
+                                     ? _ooc_frozen_mask
+                                     : make_frozen_mask(*_splat_data, n, _splat_data->means().device());
         auto vis = visibility_accumulator();
         if (vis.is_valid()) {
             vis.sync_to_stream(lfs::core::getCurrentCUDAStream());
@@ -2476,7 +2517,9 @@ namespace lfs::training {
             return;
 
         const float train_t = static_cast<float>(iter) / static_cast<float>(_params->iterations);
-        const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+        const auto frozen_mask = topology_hook_
+                                     ? _ooc_frozen_mask
+                                     : make_frozen_mask(*_splat_data, n, _splat_data->means().device());
 
         assert(!_params->opacity_decay_rendered_only || _params->gut || _rendered_count.numel() == n);
         lfs::core::Tensor reach;
@@ -2506,6 +2549,17 @@ namespace lfs::training {
             reach.is_valid() ? reach.ptr<float>() : nullptr,
             opaque_preserving_decay,
             scale_decay_rendered_only);
+        if (topology_hook_) {
+            last_decay_epoch_ = ooc::DecayEpoch{
+                .iter = iter,
+                .train_t = train_t,
+                .opacity_decay = _params->opacity_decay,
+                .scale_decay = _params->scale_decay,
+                .covered_log_size_floor = _covered_log_size_floor,
+                .opaque_preserving_decay = opaque_preserving_decay,
+                .opacity_decay_rendered_only = _params->opacity_decay_rendered_only && !_params->gut,
+                .scale_decay_rendered_only = scale_decay_rendered_only};
+        }
     }
 
     void MRNF::enforce_max_cap() {
@@ -2637,8 +2691,11 @@ namespace lfs::training {
         auto active_region = _free_mask.slice(0, 0, current_size);
         auto free_indices = compact_bool_indices(active_region,
                                                  active_region.count_nonzero());
-        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_indices.device());
-            frozen_mask.is_valid() && free_indices.numel() > 0) {
+        const auto frozen_mask = topology_hook_ && _ooc_frozen_mask.is_valid() &&
+                                         _ooc_frozen_mask.numel() == current_size
+                                     ? _ooc_frozen_mask
+                                     : make_frozen_mask(*_splat_data, current_size, free_indices.device());
+        if (frozen_mask.is_valid() && free_indices.numel() > 0) {
             auto trainable = frozen_mask.index_select(0, free_indices).logical_not();
             free_indices = free_indices.index_select(0, trainable.nonzero().squeeze(-1));
         }
@@ -2703,6 +2760,7 @@ namespace lfs::training {
 
         clear_rendered_support(target_indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, target_indices, false);
+        notify_rows(topology_hook_, target_indices, &ooc::ITopologyHook::on_reuse_free_slots);
 
         return {target_indices, count - slots_to_fill};
     }
@@ -2781,13 +2839,18 @@ namespace lfs::training {
         _optimizer->add_new_params(ParamType::Opacity, append_opacity, true);
         // Append live (false) deleted rows now that size() has advanced.
         append_live_deleted_rows(*_splat_data, _free_mask, n_append);
+        if (topology_hook_ && _ooc_frozen_mask.is_valid())
+            _ooc_frozen_mask.append_zeros(n_append);
         if (_splat_data->has_deleted_mask() &&
             !_splat_data->deleted_mask_matches_size()) {
             _splat_data->reconcile_deleted_mask();
         }
-        if (_splat_data->has_frozen_ranges()) {
+        if (topology_hook_ && _ooc_frozen_mask.is_valid())
+            _optimizer->set_frozen_mask(_ooc_frozen_mask);
+        else if (_splat_data->has_frozen_ranges())
             apply_frozen_ranges_to_optimizer(*_splat_data, *_optimizer);
-        }
+        if (topology_hook_)
+            topology_hook_->on_append(old_size, old_size + n_append);
 
         return n_append;
     }
@@ -2800,6 +2863,8 @@ namespace lfs::training {
 
         const auto device = _splat_data->means().device();
         const size_t reserved = std::max(target_size, splat_reserved_capacity(*_splat_data));
+        if (topology_hook_ && _ooc_frozen_mask.is_valid())
+            grow_tensor_preserving_prefix(_ooc_frozen_mask, reserved);
         const auto ensure = [&](Tensor& tensor, const DataType dtype) {
             if (!tensor.is_valid() || tensor.ndim() != 1 || tensor.device() != device ||
                 tensor.dtype() != dtype) {

@@ -50,6 +50,15 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", Integer},
             OptimizationCliBinding{"--morton-reorder-interval", "morton_reorder_interval", Integer},
             OptimizationCliBinding{"--max-cap", "max_cap", Integer},
+            OptimizationCliBinding{"--out-of-core", "out_of_core", Bool},
+            OptimizationCliBinding{"--ooc-allow-approx-drop", "ooc_allow_approx_drop", Bool},
+            OptimizationCliBinding{"--ooc-block-capacity", "ooc_block_capacity", Integer},
+            OptimizationCliBinding{"--ooc-budget-blocks", "ooc_working_set_budget_blocks", Integer},
+            OptimizationCliBinding{"--ooc-window-size", "ooc_camera_window_size", Integer},
+            OptimizationCliBinding{"--ooc-steps-per-window", "ooc_steps_per_window", Integer},
+            OptimizationCliBinding{"--ooc-fov-margin-rad", "ooc_fov_margin_rad", Float},
+            OptimizationCliBinding{"--ooc-opacity-cull-threshold", "ooc_opacity_cull_threshold", Float},
+            OptimizationCliBinding{"--ooc-checkpoint-dir", "ooc_checkpoint_dir", String},
             OptimizationCliBinding{"--min-opacity", "min_opacity", Float},
             OptimizationCliBinding{"--cropbox-lr-scale", "cropbox_lr_scale", Float},
             OptimizationCliBinding{"--cropbox-loss-weight", "cropbox_loss_weight", Float},
@@ -844,6 +853,15 @@ namespace {
             ::args::ValueFlag<int> sh_degree_interval(training_group, "sh_degree_interval", lfs::core::args::optimization_cli_help("--sh-degree-interval"), {"sh-degree-interval"});
             ::args::ValueFlag<int> morton_reorder_interval(training_group, "morton_reorder_interval", lfs::core::args::optimization_cli_help("--morton-reorder-interval"), {"morton-reorder-interval"});
             ::args::ValueFlag<int> max_cap(training_group, "max_cap", lfs::core::args::optimization_cli_help("--max-cap"), {"max-cap"});
+            ::args::Flag out_of_core(training_group, "enabled", "Enable out-of-core MRNF training", {"out-of-core"});
+            ::args::ValueFlag<int64_t> ooc_block_capacity(training_group, "rows", "Gaussian rows per storage block", {"ooc-block-capacity"});
+            ::args::ValueFlag<int64_t> ooc_budget_blocks(training_group, "blocks", "Resident block budget; 0 is automatic", {"ooc-budget-blocks"});
+            ::args::ValueFlag<int64_t> ooc_window_size(training_group, "cameras", "Cameras per out-of-core window", {"ooc-window-size"});
+            ::args::ValueFlag<int64_t> ooc_steps_per_window(training_group, "steps", "Steps per out-of-core camera window", {"ooc-steps-per-window"});
+            ::args::ValueFlag<float> ooc_fov_margin_rad(training_group, "radians", "Out-of-core visibility FOV margin", {"ooc-fov-margin-rad"});
+            ::args::ValueFlag<float> ooc_opacity_cull_threshold(training_group, "threshold", "Out-of-core opacity cull threshold", {"ooc-opacity-cull-threshold"});
+            ::args::Flag ooc_allow_approx_drop(training_group, "enabled", "Allow approximate out-of-core row dropping", {"ooc-allow-approx-drop"});
+            ::args::ValueFlag<std::string> ooc_checkpoint_dir(training_group, "path", "External out-of-core checkpoint directory", {"ooc-checkpoint-dir"});
             ::args::ValueFlag<float> min_opacity(training_group, "min_opacity", lfs::core::args::optimization_cli_help("--min-opacity"), {"min-opacity"});
             ::args::ValueFlag<std::string> cropbox(training_group, "x0,y0,z0,x1,y1,z1", "Train with a region of interest: an enabled crop box on the training model with that minimum and maximum corner in the dataset's coordinates, set up when a headless run starts a fresh model. --cropbox-rotation turns it, --cropbox-loss-weight 0 ignores every pixel outside it and --crop keeps only the splats inside it", {"cropbox"});
             ::args::ValueFlag<std::string> cropbox_rotation(training_group, "rx,ry,rz", "Turn the --cropbox box about its centre, keeping its size, by rx, ry and rz degrees about the dataset's X, Y and Z axes, the frame of the --cropbox corners: the rotation Rx(rx)*Ry(ry)*Rz(rz), turning the box about Z first, then Y, then X. Without it the box stays axis-aligned. The GUI transform panel shows the box in the viewer's axes, with Y and Z flipped, so its Rotation fields show the same turn as rx+180, ry, rz rather than the same numbers", {"cropbox-rotation"});
@@ -1773,6 +1791,13 @@ namespace {
                                         tcp_broadcast_connection_port_val = tcp_broadcast_connection_port ? std::optional<int>(::args::get(tcp_broadcast_connection_port)) : std::optional<int>(),
                                         tcp_connection_flag = bool(tcp_connection),
                                         max_cap_val = cli_option_present({"--max-cap"}) ? std::optional<int>(::args::get(max_cap)) : std::optional<int>(),
+                                        ooc_block_capacity_val = cli_option_present({"--ooc-block-capacity"}) ? std::optional<int64_t>(::args::get(ooc_block_capacity)) : std::optional<int64_t>(),
+                                        ooc_budget_blocks_val = cli_option_present({"--ooc-budget-blocks"}) ? std::optional<int64_t>(::args::get(ooc_budget_blocks)) : std::optional<int64_t>(),
+                                        ooc_window_size_val = cli_option_present({"--ooc-window-size"}) ? std::optional<int64_t>(::args::get(ooc_window_size)) : std::optional<int64_t>(),
+                                        ooc_steps_per_window_val = cli_option_present({"--ooc-steps-per-window"}) ? std::optional<int64_t>(::args::get(ooc_steps_per_window)) : std::optional<int64_t>(),
+                                        ooc_fov_margin_rad_val = cli_option_present({"--ooc-fov-margin-rad"}) ? std::optional<float>(::args::get(ooc_fov_margin_rad)) : std::optional<float>(),
+                                        ooc_opacity_cull_threshold_val = cli_option_present({"--ooc-opacity-cull-threshold"}) ? std::optional<float>(::args::get(ooc_opacity_cull_threshold)) : std::optional<float>(),
+                                        ooc_checkpoint_dir_val = cli_option_present({"--ooc-checkpoint-dir"}) ? std::optional<std::string>(::args::get(ooc_checkpoint_dir)) : std::optional<std::string>(),
                                         config_file_val = cli_option_present({"--config"}) ? std::optional<std::string>(::args::get(config_file)) : std::optional<std::string>(),
                                         images_folder_val = cli_option_present({"--images"}) ? std::optional<std::string>(::args::get(images_folder)) : std::optional<std::string>(),
                                         test_every_val = cli_option_present({"--test-every"}) ? std::optional<int>(::args::get(test_every)) : std::optional<int>(),
@@ -1832,6 +1857,8 @@ namespace {
                                         no_exposure_correction_flag = bool(no_exposure_correction),
                                         opacity_decay_rendered_only_flag = bool(opacity_decay_rendered_only),
                                         crop_flag = bool(crop),
+                                        out_of_core_flag = bool(out_of_core),
+                                        ooc_allow_approx_drop_flag = bool(ooc_allow_approx_drop),
                                         no_opacity_decay_rendered_only_flag = bool(no_opacity_decay_rendered_only),
                                         pose_opt_flag = bool(pose_opt),
                                         no_calibration_correction_flag = bool(no_calibration_correction),
@@ -1975,6 +2002,27 @@ namespace {
                     LOG_WARN("--sharpen-radius only applies to the usm kernel; {} ignores it",
                              lfs::core::sharpen_kernel_name(ds.loading_params.sharpen.kernel));
                 setVal(max_cap_val, opt.max_cap);
+                if (out_of_core_flag)
+                    opt.out_of_core = true;
+                if (ooc_allow_approx_drop_flag)
+                    opt.ooc_allow_approx_drop = true;
+                if ((ooc_block_capacity_val && *ooc_block_capacity_val <= 0) ||
+                    (ooc_budget_blocks_val && *ooc_budget_blocks_val < 0) ||
+                    (ooc_window_size_val && *ooc_window_size_val <= 0) ||
+                    (ooc_steps_per_window_val && *ooc_steps_per_window_val <= 0))
+                    return std::unexpected("Out-of-core capacities, window size, and steps must be positive (budget may be zero)");
+                if (ooc_block_capacity_val)
+                    opt.ooc_block_capacity = static_cast<size_t>(*ooc_block_capacity_val);
+                if (ooc_budget_blocks_val)
+                    opt.ooc_working_set_budget_blocks = static_cast<size_t>(*ooc_budget_blocks_val);
+                if (ooc_window_size_val)
+                    opt.ooc_camera_window_size = static_cast<size_t>(*ooc_window_size_val);
+                if (ooc_steps_per_window_val)
+                    opt.ooc_steps_per_window = static_cast<size_t>(*ooc_steps_per_window_val);
+                setVal(ooc_fov_margin_rad_val, opt.ooc_fov_margin_rad);
+                setVal(ooc_opacity_cull_threshold_val, opt.ooc_opacity_cull_threshold);
+                if (ooc_checkpoint_dir_val)
+                    opt.ooc_checkpoint_dir = *ooc_checkpoint_dir_val;
                 setVal(tcp_server_connection_port_val, svs.tcp_server_connection_port);
                 setVal(tcp_broadcast_connection_port_val, svs.tcp_broadcast_connection_port);
                 setFlag(tcp_connection_flag, svs.tcp_connection);
