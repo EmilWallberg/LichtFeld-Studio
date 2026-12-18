@@ -130,6 +130,9 @@ namespace lfs::training::ooc {
             const auto initialized = [](const Tensor* tensor) {
                 return tensor && tensor->is_valid() && tensor->numel() > 0;
             };
+            const auto refine_weight = initialized(mrnf ? mrnf->refine_weight_max : nullptr)
+                                           ? host_f32(*mrnf->refine_weight_max)
+                                           : std::vector<float>{};
             const auto peak = initialized(mrnf ? mrnf->blend_peak : nullptr) ? host_f32(*mrnf->blend_peak) : std::vector<float>{};
             const auto renders = initialized(mrnf ? mrnf->renders : nullptr) ? host_f32(*mrnf->renders) : std::vector<float>{};
             const auto frozen = initialized(mrnf ? mrnf->frozen_mask : nullptr) ? host_u8(*mrnf->frozen_mask) : std::vector<uint8_t>{};
@@ -141,6 +144,8 @@ namespace lfs::training::ooc {
                 densification_channels = shape.rank() == 2 ? shape[0] : 1;
             }
             for (auto& block : store_.blocks) {
+                if (refine_weight.size() >= n)
+                    block.enable_refine_weight();
                 block.peak_rows_enabled = peak.size() >= n && renders.size() >= n;
                 block.has_frozen_rows = frozen.size() >= n;
                 if (block.peak_rows_enabled) {
@@ -156,6 +161,8 @@ namespace lfs::training::ooc {
                     const size_t src = permutation[base + slot];
                     if ((!deleted.empty() && deleted[src]) || (!free_mask.empty() && src < free_mask.size() && free_mask[src]))
                         store_.mark_slot_free(block.id, static_cast<uint32_t>(slot));
+                    if (block.refine_weight_enabled)
+                        block.refine_weight_max[slot] = refine_weight[src];
                     if (block.peak_rows_enabled) {
                         block.blend_peak[slot] = peak[src];
                         block.renders[slot] = renders[src];
@@ -215,6 +222,10 @@ namespace lfs::training::ooc {
         return {};
     }
     size_t OutOfCoreCoordinator::admit_growth(size_t requested) {
+        return admit_growth(requested, 0);
+    }
+
+    size_t OutOfCoreCoordinator::admit_growth(size_t requested, size_t max_global_gaussians) {
         const size_t resident_free = [&] {
             size_t count = 0;
             for (BlockId id : resident_blocks_)
@@ -222,10 +233,16 @@ namespace lfs::training::ooc {
             return count;
         }();
         size_t allowance = requested;
+        if (max_global_gaussians) {
+            const size_t live = store_.id_to_slot_.size();
+            allowance = std::min(allowance, max_global_gaussians > live
+                                                ? max_global_gaussians - live
+                                                : 0);
+        }
         if (config_.working_set_budget_blocks) {
             const size_t budget_capacity = config_.working_set_budget_blocks * store_.block_capacity;
             const size_t occupied = resident_blocks_.size() * store_.block_capacity;
-            allowance = std::min(requested, resident_free + (budget_capacity > occupied ? budget_capacity - occupied : 0));
+            allowance = std::min(allowance, resident_free + (budget_capacity > occupied ? budget_capacity - occupied : 0));
         }
         if (!allowance)
             return 0;
@@ -244,6 +261,9 @@ namespace lfs::training::ooc {
                                        store_.shn_mode, store_.moment_modes,
                                        !store_.blocks.empty() && store_.blocks.front().peak_rows_enabled,
                                        !store_.blocks.empty() && store_.blocks.front().has_frozen_rows);
+            if (!store_.blocks.empty() && store_.blocks.front().refine_weight_enabled)
+                store_.blocks.back().enable_refine_weight();
+            store_.blocks.back().last_step = store_.global_step_;
             directory_.update(visibility_entry(store_.blocks.back()));
         }
         return std::min(allowance, available + blocks_needed * store_.block_capacity);
@@ -290,11 +310,24 @@ namespace lfs::training::ooc {
             return;
         const size_t target_residents = (new_rows + store_.block_capacity - 1) / store_.block_capacity;
         while (resident_blocks_.size() < target_residents && store_.blocks.size() < kInvalidBlockId) {
-            const auto id = static_cast<BlockId>(store_.blocks.size());
-            store_.blocks.emplace_back(id, store_.block_capacity, store_.sh_degree, store_.shn_mode, store_.moment_modes,
-                                       !store_.blocks.empty() && store_.blocks.front().peak_rows_enabled,
-                                       !store_.blocks.empty() && store_.blocks.front().has_frozen_rows);
-            directory_.update(visibility_entry(store_.blocks.back()));
+            const auto unused_block = std::find_if(store_.blocks.begin(), store_.blocks.end(), [&](const StorageBlock& block) {
+                return block.live_count == 0 &&
+                       std::find(resident_blocks_.begin(), resident_blocks_.end(), block.id) == resident_blocks_.end();
+            });
+            BlockId id;
+            if (unused_block != store_.blocks.end()) {
+                id = unused_block->id;
+                unused_block->last_step = store_.global_step_;
+            } else {
+                id = static_cast<BlockId>(store_.blocks.size());
+                store_.blocks.emplace_back(id, store_.block_capacity, store_.sh_degree, store_.shn_mode, store_.moment_modes,
+                                           !store_.blocks.empty() && store_.blocks.front().peak_rows_enabled,
+                                           !store_.blocks.empty() && store_.blocks.front().has_frozen_rows);
+                if (!store_.blocks.empty() && store_.blocks.front().refine_weight_enabled)
+                    store_.blocks.back().enable_refine_weight();
+                store_.blocks.back().last_step = store_.global_step_;
+            }
+            directory_.update(visibility_entry(store_.blocks[id]));
             resident_blocks_.push_back(id);
         }
         for (size_t row = old_rows; row < new_rows; ++row) {

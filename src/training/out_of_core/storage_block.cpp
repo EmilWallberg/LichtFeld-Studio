@@ -117,6 +117,8 @@ namespace lfs::training::ooc {
             return fail("peak payload size mismatch");
         if (has_frozen_rows ? frozen_mask.size() != capacity : !frozen_mask.empty())
             return fail("frozen payload size mismatch");
+        if (refine_weight_enabled ? refine_weight_max.size() != capacity : !refine_weight_max.empty())
+            return fail("refine-weight payload size mismatch");
         if (densification_info_enabled
                 ? (densification_channels == 0 || densification_info.size() != capacity * densification_channels)
                 : !densification_info.empty())

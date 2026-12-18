@@ -149,6 +149,8 @@ namespace lfs::training::ooc {
             vecput(o, b.renders);
             vecput(o, b.frozen_mask);
             vecput(o, b.densification_info);
+            if (b.refine_weight_enabled)
+                vecput(o, b.refine_weight_max);
             o.flush();
             const bool ok = bool(o);
             o.close();
@@ -232,6 +234,10 @@ namespace lfs::training::ooc {
             VEC(renders, peak ? capacity : 0);
             VEC(frozen_mask, frozen ? capacity : 0);
             VEC(densification_info, densification ? capacity * densification_channels : 0);
+            if (i.peek() != std::char_traits<char>::eof()) {
+                VEC(refine_weight_max, capacity);
+                b.refine_weight_enabled = true;
+            }
 #undef VEC
             return i.peek() == std::char_traits<char>::eof();
         }

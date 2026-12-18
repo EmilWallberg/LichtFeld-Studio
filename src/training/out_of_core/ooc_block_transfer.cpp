@@ -123,6 +123,8 @@ namespace lfs::training::ooc {
         b.opacity = allocate_rows(rows, 1, attr_type);
         b.deleted = Tensor::zeros_direct({rows}, rows, Device::CUDA, DataType::Bool);
         if (mrnf) {
+            if (mrnf->refine_weight_max)
+                b.refine_weight_max = allocate_vector(rows, DataType::Float32);
             if (mrnf->blend_peak)
                 b.blend_peak = allocate_vector(rows, DataType::Float32);
             if (mrnf->renders)
@@ -311,6 +313,10 @@ namespace lfs::training::ooc {
             }
         }
         if (mrnf) {
+            if (mrnf->refine_weight_max && mrnf->refine_weight_max->is_valid() &&
+                mrnf->refine_weight_max->numel() > 0 && dst.refine_weight_max.empty()) {
+                dst.enable_refine_weight();
+            }
             if (mrnf->blend_peak && mrnf->blend_peak->is_valid() &&
                 mrnf->blend_peak->numel() > 0 && dst.blend_peak.empty())
                 dst.blend_peak.resize(dst.capacity);
@@ -343,6 +349,9 @@ namespace lfs::training::ooc {
                 }
                 return {};
             };
+            s = copy_rows(mrnf->refine_weight_max, dst.refine_weight_max);
+            if (!s)
+                return s;
             s = copy_rows(mrnf->blend_peak, dst.blend_peak);
             if (!s)
                 return s;
@@ -460,6 +469,11 @@ namespace lfs::training::ooc {
                 if (!s)
                     return s;
             }
+        }
+        if (!src.refine_weight_max.empty()) {
+            s = copy_host_to_working(src.refine_weight_max, dst.refine_weight_max, dst_block, c, rows, stream);
+            if (!s)
+                return s;
         }
         if (!src.blend_peak.empty()) {
             s = copy_host_to_working(src.blend_peak, dst.blend_peak, dst_block, c, rows, stream);
@@ -610,7 +624,8 @@ namespace lfs::training::ooc {
             }
         }
         if (mrnf) {
-            for (auto [src, out] : {std::pair{mrnf->blend_peak, &dst.blend_peak},
+            for (auto [src, out] : {std::pair{mrnf->refine_weight_max, &dst.refine_weight_max},
+                                    std::pair{mrnf->blend_peak, &dst.blend_peak},
                                     std::pair{mrnf->renders, &dst.renders},
                                     std::pair{mrnf->frozen_mask, &dst.frozen_mask},
                                     std::pair{mrnf->densification_info, &dst.densification_info}}) {
@@ -666,6 +681,8 @@ namespace lfs::training::ooc {
         opt.lazy_last_step_mutable() = Tensor{};
         opt.geom_last_step_mutable() = Tensor{};
         if (mrnf) {
+            if (mrnf->refine_weight_max)
+                *mrnf->refine_weight_max = std::move(b.refine_weight_max);
             if (mrnf->blend_peak)
                 *mrnf->blend_peak = std::move(b.blend_peak);
             if (mrnf->renders)

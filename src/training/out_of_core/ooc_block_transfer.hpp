@@ -24,6 +24,7 @@ namespace lfs::training::ooc {
         std::array<lfs::core::Tensor, 6> exp_avg;
         std::array<lfs::core::Tensor, 6> joint_bounds;
         std::array<lfs::core::Tensor, 6> grad;
+        lfs::core::Tensor refine_weight_max;
         lfs::core::Tensor blend_peak;
         lfs::core::Tensor renders;
         lfs::core::Tensor frozen_mask;

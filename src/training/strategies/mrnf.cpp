@@ -1235,7 +1235,8 @@ namespace lfs::training {
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (!topology_hook_ || !_ooc_frozen_mask.is_valid() || _ooc_frozen_mask.numel() != n)
             _ooc_frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
-        return {.blend_peak = &_blend_peak,
+        return {.refine_weight_max = &_refine_weight_max,
+                .blend_peak = &_blend_peak,
                 .renders = &_renders,
                 .frozen_mask = _ooc_frozen_mask.is_valid() ? &_ooc_frozen_mask : nullptr,
                 .free_mask = &_free_mask,
@@ -2003,7 +2004,12 @@ namespace lfs::training {
         using namespace lfs::core;
         assert(split_indices.ndim() == 1 && split_indices.dtype() == DataType::Int64 && chunk_rows > 0);
         const size_t requested = split_indices.numel();
-        const size_t K = topology_hook_ ? std::min(requested, topology_hook_->admit_growth(requested)) : requested;
+        const size_t max_global_gaussians = _params->max_cap > 0
+                                                ? static_cast<size_t>(_params->max_cap)
+                                                : 0;
+        const size_t K = topology_hook_
+                             ? std::min(requested, topology_hook_->admit_growth(requested, max_global_gaussians))
+                             : requested;
         const size_t sh_rest = _splat_data->max_sh_coeffs_rest();
         const bool use_shN = sh_rest > 0 &&
                              _splat_data->shN().is_valid() &&
@@ -2935,8 +2941,14 @@ namespace lfs::training {
                             ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
                                        static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
                             : seeds.size();
-        const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
-                                                  _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
+        size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+                                            _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
+        if (topology_hook_) {
+            const size_t max_global_gaussians = _params->max_cap > 0
+                                                    ? static_cast<size_t>(_params->max_cap)
+                                                    : 0;
+            count = std::min(count, topology_hook_->admit_growth(count, max_global_gaussians));
+        }
         if (count == 0) {
             return 0;
         }

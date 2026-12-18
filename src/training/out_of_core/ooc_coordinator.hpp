@@ -19,6 +19,7 @@
 
 namespace lfs::training::ooc {
     struct MrnfRowViews {
+        lfs::core::Tensor* refine_weight_max = nullptr;
         lfs::core::Tensor* blend_peak = nullptr;
         lfs::core::Tensor* renders = nullptr;
         lfs::core::Tensor* frozen_mask = nullptr;
@@ -52,6 +53,7 @@ namespace lfs::training::ooc {
 
         bool allow_working_set_compaction() const override { return false; }
         size_t admit_growth(size_t requested_children) override;
+        size_t admit_growth(size_t requested_children, size_t max_global_gaussians) override;
         void on_soft_delete(std::span<const uint32_t> gpu_rows) override;
         void on_reuse_free_slots(std::span<const uint32_t> gpu_rows) override;
         void on_append(size_t old_rows, size_t new_rows) override;

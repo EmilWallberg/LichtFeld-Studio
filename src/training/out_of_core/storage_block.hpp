@@ -35,11 +35,18 @@ namespace lfs::training::ooc {
         std::vector<float> shN_bounds;
         std::array<MomentPayload, 6> moments;
         std::array<int64_t, 6> param_step_count{};
+        bool refine_weight_enabled = false;
+        std::vector<float> refine_weight_max;
         std::vector<float> blend_peak, renders;
         std::vector<uint8_t> frozen_mask;
         bool densification_info_enabled = false;
         uint32_t densification_channels = 0;
         std::vector<float> densification_info;
+        void enable_refine_weight() {
+            refine_weight_enabled = true;
+            refine_weight_max.resize(capacity);
+        }
+
         void enable_densification_info(uint32_t channels = 0) {
             densification_info_enabled = channels != 0;
             densification_channels = channels;
