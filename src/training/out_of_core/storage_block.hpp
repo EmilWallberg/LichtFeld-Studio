@@ -42,6 +42,14 @@ namespace lfs::training::ooc {
         bool densification_info_enabled = false;
         uint32_t densification_channels = 0;
         std::vector<float> densification_info;
+        // Per-block MRNF row payloads are checkpointed with the rest of the block state.
+        std::vector<float> rendered_count, precomputed_edge_scores, edge_score_sum, edge_view_scores, step_blend_peak;
+        std::vector<uint8_t> far_field_mask, raw_support_mask, flat_class_mask, exchange_free_before_growth;
+        std::vector<float> exchange_importance_sum, exchange_birth, exchange_view_count, exchange_window_views;
+        std::vector<float> ray_depth_state;
+        std::array<std::vector<int32_t>, 4> temporal_motion_rows;
+        // Encoded per-row Adam clocks preserve lazy updates across residency changes.
+        std::vector<uint16_t> shn_lazy_last_step, geom_lazy_last_step;
         void enable_refine_weight() {
             refine_weight_enabled = true;
             refine_weight_max.resize(capacity);

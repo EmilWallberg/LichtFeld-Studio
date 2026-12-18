@@ -88,6 +88,18 @@ namespace lfs::training::ooc {
             v.resize(expected);
             return !n || bool(i.read(reinterpret_cast<char*>(v.data()), n * sizeof(T)));
         }
+        template <class T>
+        bool vecget_any(std::istream& i, std::vector<T>& v, uint64_t file_size) {
+            uint64_t n;
+            if (!get(i, n) || n > SIZE_MAX / sizeof(T))
+                return false;
+            const auto pos = i.tellg();
+            if (pos < 0 || static_cast<uint64_t>(pos) > file_size ||
+                n * sizeof(T) > file_size - static_cast<uint64_t>(pos))
+                return false;
+            v.resize(static_cast<size_t>(n));
+            return !n || bool(i.read(reinterpret_cast<char*>(v.data()), n * sizeof(T)));
+        }
         bool is_valid_generation_name(std::string_view name) {
             if (name.empty() || name == "." || name == ".." ||
                 name.find('/') != name.npos || name.find('\\') != name.npos)
@@ -149,8 +161,26 @@ namespace lfs::training::ooc {
             vecput(o, b.renders);
             vecput(o, b.frozen_mask);
             vecput(o, b.densification_info);
-            if (b.refine_weight_enabled)
-                vecput(o, b.refine_weight_max);
+            put(o, b.refine_weight_enabled);
+            vecput(o, b.refine_weight_max);
+            vecput(o, b.rendered_count);
+            vecput(o, b.precomputed_edge_scores);
+            vecput(o, b.edge_score_sum);
+            vecput(o, b.edge_view_scores);
+            vecput(o, b.step_blend_peak);
+            vecput(o, b.far_field_mask);
+            vecput(o, b.raw_support_mask);
+            vecput(o, b.flat_class_mask);
+            vecput(o, b.exchange_free_before_growth);
+            vecput(o, b.exchange_importance_sum);
+            vecput(o, b.exchange_birth);
+            vecput(o, b.exchange_view_count);
+            vecput(o, b.exchange_window_views);
+            vecput(o, b.ray_depth_state);
+            for (const auto& rows : b.temporal_motion_rows)
+                vecput(o, rows);
+            vecput(o, b.shn_lazy_last_step);
+            vecput(o, b.geom_lazy_last_step);
             o.flush();
             const bool ok = bool(o);
             o.close();
@@ -234,10 +264,32 @@ namespace lfs::training::ooc {
             VEC(renders, peak ? capacity : 0);
             VEC(frozen_mask, frozen ? capacity : 0);
             VEC(densification_info, densification ? capacity * densification_channels : 0);
-            if (i.peek() != std::char_traits<char>::eof()) {
-                VEC(refine_weight_max, capacity);
-                b.refine_weight_enabled = true;
-            }
+            bool refine_weight_enabled;
+            if (!get(i, refine_weight_enabled) ||
+                !vecget_any(i, b.refine_weight_max, file_size))
+                return false;
+            b.refine_weight_enabled = refine_weight_enabled;
+            if (!vecget_any(i, b.rendered_count, file_size) ||
+                !vecget_any(i, b.precomputed_edge_scores, file_size) ||
+                !vecget_any(i, b.edge_score_sum, file_size) ||
+                !vecget_any(i, b.edge_view_scores, file_size) ||
+                !vecget_any(i, b.step_blend_peak, file_size) ||
+                !vecget_any(i, b.far_field_mask, file_size) ||
+                !vecget_any(i, b.raw_support_mask, file_size) ||
+                !vecget_any(i, b.flat_class_mask, file_size) ||
+                !vecget_any(i, b.exchange_free_before_growth, file_size) ||
+                !vecget_any(i, b.exchange_importance_sum, file_size) ||
+                !vecget_any(i, b.exchange_birth, file_size) ||
+                !vecget_any(i, b.exchange_view_count, file_size) ||
+                !vecget_any(i, b.exchange_window_views, file_size) ||
+                !vecget_any(i, b.ray_depth_state, file_size))
+                return false;
+            for (auto& rows : b.temporal_motion_rows)
+                if (!vecget_any(i, rows, file_size))
+                    return false;
+            if (!vecget_any(i, b.shn_lazy_last_step, file_size) ||
+                !vecget_any(i, b.geom_lazy_last_step, file_size))
+                return false;
 #undef VEC
             return i.peek() == std::char_traits<char>::eof();
         }
@@ -349,8 +401,8 @@ namespace lfs::training::ooc {
         if (ec)
             return std::unexpected("cannot create generation temp directory: " + ec.message());
         std::ostringstream manifest;
-        manifest << std::setprecision(std::numeric_limits<float>::max_digits10);
-        manifest << "{\"schema_version\":1,\"global_step\":" << s.global_step_ << ",\"snapshot_id\":\"" << snapshot_id << "\",\"next_gaussian_id\":" << s.next_gaussian_id_ << ",\"sh_degree\":" << s.sh_degree << ",\"block_capacity\":" << s.block_capacity << ",\"shn_mode\":" << int(s.shn_mode) << ",\"moment_mode\":" << int(s.moment_mode) << ",\"median_size\":" << s.median_size << ",\"covered_log_size_floor\":" << s.covered_log_size_floor << ",\"param_step_count\":[";
+        manifest << std::setprecision(std::numeric_limits<double>::max_digits10);
+        manifest << "{\"schema_version\":4,\"global_step\":" << s.global_step_ << ",\"snapshot_id\":\"" << snapshot_id << "\",\"next_gaussian_id\":" << s.next_gaussian_id_ << ",\"sh_degree\":" << s.sh_degree << ",\"block_capacity\":" << s.block_capacity << ",\"shn_mode\":" << int(s.shn_mode) << ",\"moment_mode\":" << int(s.moment_mode) << ",\"median_size\":" << s.median_size << ",\"covered_log_size_floor\":" << s.covered_log_size_floor << ",\"param_step_count\":[";
         for (size_t g = 0; g < 6; ++g) {
             if (g)
                 manifest << ',';
@@ -394,7 +446,7 @@ namespace lfs::training::ooc {
                 manifest << ',';
             manifest << checksum(tmp / name);
         }
-        manifest << "]}\\n";
+        manifest << "]}\n";
         if (!sync_directory(tmp))
             return std::unexpected("failed to sync generation files directory");
         std::filesystem::rename(tmp, generation_dir, ec);
@@ -444,8 +496,8 @@ namespace lfs::training::ooc {
         int32_t degree = 0;
         uint64_t next_id = 0, capacity = 0, shn_value = 0, moment_value = 0, block_count = 0;
         int64_t global_step = 0;
-        if (!integer_field(text, "schema_version", schema) || schema != 1)
-            return std::unexpected("unsupported schema_version: observed " + (scalar(text, "schema_version") ? std::string(*scalar(text, "schema_version")) : "missing") + ", expected 1");
+        if (!integer_field(text, "schema_version", schema) || schema != 4)
+            return std::unexpected("unsupported schema_version: observed " + (scalar(text, "schema_version") ? std::string(*scalar(text, "schema_version")) : "missing") + ", expected 4");
         if (!integer_field(text, "global_step", global_step) || !integer_field(text, "next_gaussian_id", next_id) ||
             !integer_field(text, "sh_degree", degree) || !integer_field(text, "block_capacity", capacity) ||
             !integer_field(text, "shn_mode", shn_value) || !integer_field(text, "moment_mode", moment_value) ||
@@ -491,11 +543,12 @@ namespace lfs::training::ooc {
             return std::unexpected("manifest missing required history arrays");
         auto number = [](std::string_view v, int64_t& x) {auto [p,e]=std::from_chars(v.data(),v.data()+v.size(),x);return e==std::errc{}&&p==v.data()+v.size(); };
         auto real = [](std::string_view v, float& x) {std::string t(v);char*e=nullptr;x=std::strtof(t.c_str(),&e);return e&&*e=='\0'; };
+        auto real_double = [](std::string_view v, double& x) {std::string t(v);char*e=nullptr;x=std::strtod(t.c_str(),&e);return e&&*e=='\0'; };
         for (const auto& r : lr) {
             if (r.size() != 10)
                 return std::unexpected("lr_history entry: observed " + std::to_string(r.size()) + " fields, expected 10");
             LrHistoryEntry e;
-            if (!number(r[0], e.step) || !real(r[1], e.lr_means) || !real(r[2], e.lr_sh0) || !real(r[3], e.lr_shN) || !real(r[4], e.lr_scaling) || !real(r[5], e.lr_rotation) || !real(r[6], e.lr_opacity) || !real(r[7], e.beta1) || !real(r[8], e.beta2) || !real(r[9], e.eps))
+            if (!number(r[0], e.step) || !real(r[1], e.lr_means) || !real(r[2], e.lr_sh0) || !real(r[3], e.lr_shN) || !real(r[4], e.lr_scaling) || !real(r[5], e.lr_rotation) || !real(r[6], e.lr_opacity) || !real_double(r[7], e.beta1) || !real_double(r[8], e.beta2) || !real(r[9], e.eps))
                 return std::unexpected("invalid lr_history entry");
             s.lr_history_.push_back(e);
         }

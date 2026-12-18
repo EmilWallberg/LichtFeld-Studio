@@ -4,6 +4,7 @@
 
 #include "core/cuda/sh_layout.cuh"
 #include "lfs/training/joint_adam_codec.hpp"
+#include "lfs/training/ray_depth_step.cuh"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -122,6 +123,10 @@ namespace lfs::training::ooc {
         b.rotation = allocate_rows(rows, 4, attr_type);
         b.opacity = allocate_rows(rows, 1, attr_type);
         b.deleted = Tensor::zeros_direct({rows}, rows, Device::CUDA, DataType::Bool);
+        if (rows && opt.lazy_last_step().is_valid())
+            b.shn_lazy_last_step = Tensor::zeros_direct({rows, 2}, rows, Device::CUDA, DataType::UInt8);
+        if (rows && opt.geom_last_step().is_valid())
+            b.geom_lazy_last_step = Tensor::zeros_direct({rows, 2}, rows, Device::CUDA, DataType::UInt8);
         if (mrnf) {
             if (mrnf->refine_weight_max)
                 b.refine_weight_max = allocate_vector(rows, DataType::Float32);
@@ -135,6 +140,42 @@ namespace lfs::training::ooc {
                 b.deleted = Tensor::zeros_direct({rows}, rows, Device::CUDA, DataType::Bool);
             if (mrnf->densification_info && mrnf->densification_info->is_valid())
                 b.densification_info = allocate_aux_rows(*mrnf->densification_info, rows);
+            if (mrnf->rendered_count && mrnf->rendered_count->is_valid())
+                b.rendered_count = allocate_vector(rows, DataType::Float32);
+            if (mrnf->precomputed_edge_scores && mrnf->precomputed_edge_scores->is_valid())
+                b.precomputed_edge_scores = allocate_vector(rows, DataType::Float32);
+            if (mrnf->edge_score_sum && mrnf->edge_score_sum->is_valid())
+                b.edge_score_sum = allocate_vector(rows, DataType::Float32);
+            if (mrnf->edge_view_scores && mrnf->edge_view_scores->is_valid())
+                b.edge_view_scores = allocate_vector(rows, DataType::Float32);
+            if (mrnf->step_blend_peak && mrnf->step_blend_peak->is_valid())
+                b.step_blend_peak = allocate_vector(rows, DataType::Float32);
+            if (mrnf->far_field_mask && mrnf->far_field_mask->is_valid())
+                b.far_field_mask = allocate_vector(rows, DataType::Bool);
+            if (mrnf->raw_support_mask && mrnf->raw_support_mask->is_valid())
+                b.raw_support_mask = allocate_vector(rows, DataType::Bool);
+            if (mrnf->flat_class_mask && mrnf->flat_class_mask->is_valid())
+                b.flat_class_mask = allocate_vector(rows, DataType::Bool);
+            if (mrnf->exchange_free_before_growth && mrnf->exchange_free_before_growth->is_valid())
+                b.exchange_free_before_growth = allocate_vector(rows, DataType::Bool);
+            if (mrnf->exchange_importance_sum && mrnf->exchange_importance_sum->is_valid())
+                b.exchange_importance_sum = allocate_vector(rows, DataType::Float32);
+            if (mrnf->exchange_birth && mrnf->exchange_birth->is_valid())
+                b.exchange_birth = allocate_vector(rows, DataType::Float32);
+            if (mrnf->exchange_view_count && mrnf->exchange_view_count->is_valid())
+                b.exchange_view_count = allocate_vector(rows, DataType::Float32);
+            if (mrnf->exchange_window_views && mrnf->exchange_window_views->is_valid())
+                b.exchange_window_views = allocate_vector(rows, DataType::Float32);
+            if (mrnf->ray_depth_state && (mrnf->ray_depth_state->is_valid() || mrnf->ray_depth_lr > 0.f)) {
+                b.ray_depth_state = allocate_rows(rows, lfs::training::ray_depth::kStateStride, DataType::Float32);
+                b.ray_depth_state.fill_(lfs::training::ray_depth::kUnobserved);
+            }
+            for (size_t i = 0; i < mrnf->temporal_motion_rows.size(); ++i) {
+                const auto* tensor = mrnf->temporal_motion_rows[i];
+                if (tensor && tensor->is_valid() && tensor->ndim() == 2 &&
+                    tensor->dtype() == DataType::Int32)
+                    b.temporal_motion_rows[i] = allocate_rows(rows, tensor->shape()[1], DataType::Int32);
+            }
         }
         if (rows == 0)
             return b;
@@ -256,6 +297,20 @@ namespace lfs::training::ooc {
             if (!s)
                 return s;
         }
+        const auto copy_step_clock = [&](const Tensor& source, std::vector<uint16_t>& out) {
+            if (!source.is_valid() || base_row >= source.shape()[0])
+                return std::expected<void, std::string>{};
+            const size_t count = std::min(live_rows, source.shape()[0] - base_row);
+            out.resize(c);
+            return cuda_copy(out.data(), static_cast<const std::byte*>(source.data_ptr()) + base_row * sizeof(uint16_t),
+                             count * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream);
+        };
+        s = copy_step_clock(opt.lazy_last_step(), dst.shn_lazy_last_step);
+        if (!s)
+            return s;
+        s = copy_step_clock(opt.geom_last_step(), dst.geom_lazy_last_step);
+        if (!s)
+            return s;
         for (size_t g = 0; g < 6; ++g) {
             const auto* st = opt.get_state(kParamTypes[g]);
             if (!st || !st->exp_avg.is_valid())
@@ -334,18 +389,69 @@ namespace lfs::training::ooc {
                 if (dst.densification_info.empty())
                     dst.enable_densification_info(channels);
             }
+            auto prepare_vector = [&](Tensor* tensor, std::vector<float>& rows) {
+                if (tensor && tensor->is_valid() && rows.empty())
+                    rows.resize(c);
+            };
+            prepare_vector(mrnf->rendered_count, dst.rendered_count);
+            prepare_vector(mrnf->precomputed_edge_scores, dst.precomputed_edge_scores);
+            prepare_vector(mrnf->edge_score_sum, dst.edge_score_sum);
+            prepare_vector(mrnf->edge_view_scores, dst.edge_view_scores);
+            prepare_vector(mrnf->step_blend_peak, dst.step_blend_peak);
+            prepare_vector(mrnf->exchange_importance_sum, dst.exchange_importance_sum);
+            prepare_vector(mrnf->exchange_birth, dst.exchange_birth);
+            prepare_vector(mrnf->exchange_view_count, dst.exchange_view_count);
+            prepare_vector(mrnf->exchange_window_views, dst.exchange_window_views);
+            auto prepare_mask = [&](Tensor* tensor, std::vector<uint8_t>& rows) {
+                if (tensor && tensor->is_valid() && rows.empty())
+                    rows.resize(c);
+            };
+            prepare_mask(mrnf->far_field_mask, dst.far_field_mask);
+            prepare_mask(mrnf->raw_support_mask, dst.raw_support_mask);
+            prepare_mask(mrnf->flat_class_mask, dst.flat_class_mask);
+            prepare_mask(mrnf->exchange_free_before_growth, dst.exchange_free_before_growth);
+            if (mrnf->rendered_count && !mrnf->rendered_count->is_valid())
+                dst.rendered_count.clear();
+            if (mrnf->precomputed_edge_scores && !mrnf->precomputed_edge_scores->is_valid())
+                dst.precomputed_edge_scores.clear();
+            if (mrnf->edge_score_sum && !mrnf->edge_score_sum->is_valid())
+                dst.edge_score_sum.clear();
+            if (mrnf->edge_view_scores && !mrnf->edge_view_scores->is_valid())
+                dst.edge_view_scores.clear();
+            if (mrnf->step_blend_peak && !mrnf->step_blend_peak->is_valid())
+                dst.step_blend_peak.clear();
+            if (mrnf->far_field_mask && !mrnf->far_field_mask->is_valid())
+                dst.far_field_mask.clear();
+            if (mrnf->raw_support_mask && !mrnf->raw_support_mask->is_valid())
+                dst.raw_support_mask.clear();
+            if (mrnf->flat_class_mask && !mrnf->flat_class_mask->is_valid())
+                dst.flat_class_mask.clear();
+            if (mrnf->exchange_free_before_growth && !mrnf->exchange_free_before_growth->is_valid())
+                dst.exchange_free_before_growth.clear();
+            if (mrnf->exchange_importance_sum && !mrnf->exchange_importance_sum->is_valid())
+                dst.exchange_importance_sum.clear();
+            if (mrnf->exchange_birth && !mrnf->exchange_birth->is_valid())
+                dst.exchange_birth.clear();
+            if (mrnf->exchange_view_count && !mrnf->exchange_view_count->is_valid())
+                dst.exchange_view_count.clear();
+            if (mrnf->exchange_window_views && !mrnf->exchange_window_views->is_valid())
+                dst.exchange_window_views.clear();
             auto copy_rows = [&](Tensor* t, std::vector<float>& out) -> std::expected<void, std::string> {
                 if (!t || !t->is_valid() || out.empty())
                     return {};
                 const size_t channels = t == mrnf->densification_info && t->ndim() > 1 ? t->shape()[0] : 1;
                 const size_t total_rows = t->ndim() > 1 ? t->shape()[1] : t->shape()[0];
+                const size_t available = block * c < total_rows ? std::min(live_rows, total_rows - block * c) : 0;
                 for (size_t ch = 0; ch < channels; ++ch) {
-                    const size_t offset = (ch * total_rows + block * c) * sizeof(float);
-                    auto e = cuda_copy(out.data() + ch * c,
-                                       static_cast<const std::byte*>(t->data_ptr()) + offset,
-                                       live_rows * sizeof(float), cudaMemcpyDeviceToHost, stream);
-                    if (!e)
-                        return e;
+                    if (available > 0) {
+                        const size_t offset = (ch * total_rows + block * c) * sizeof(float);
+                        auto e = cuda_copy(out.data() + ch * c,
+                                           static_cast<const std::byte*>(t->data_ptr()) + offset,
+                                           available * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                        if (!e)
+                            return e;
+                    }
+                    std::fill(out.begin() + ch * c + available, out.begin() + (ch + 1) * c, 0.f);
                 }
                 return {};
             };
@@ -355,7 +461,34 @@ namespace lfs::training::ooc {
             s = copy_rows(mrnf->blend_peak, dst.blend_peak);
             if (!s)
                 return s;
+            s = copy_rows(mrnf->rendered_count, dst.rendered_count);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->precomputed_edge_scores, dst.precomputed_edge_scores);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->edge_score_sum, dst.edge_score_sum);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->edge_view_scores, dst.edge_view_scores);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->step_blend_peak, dst.step_blend_peak);
+            if (!s)
+                return s;
             s = copy_rows(mrnf->renders, dst.renders);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->exchange_importance_sum, dst.exchange_importance_sum);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->exchange_birth, dst.exchange_birth);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->exchange_view_count, dst.exchange_view_count);
+            if (!s)
+                return s;
+            s = copy_rows(mrnf->exchange_window_views, dst.exchange_window_views);
             if (!s)
                 return s;
             s = copy_rows(mrnf->densification_info, dst.densification_info);
@@ -366,6 +499,75 @@ namespace lfs::training::ooc {
                               live_rows, cudaMemcpyDeviceToHost, stream);
                 if (!s)
                     return s;
+            }
+            auto copy_mask = [&](Tensor* tensor, std::vector<uint8_t>& out) -> std::expected<void, std::string> {
+                if (!tensor || !tensor->is_valid() || out.empty())
+                    return {};
+                const size_t total_rows = tensor->ndim() > 1 ? tensor->shape()[1] : tensor->shape()[0];
+                const size_t available = block * c < total_rows ? std::min(live_rows, total_rows - block * c) : 0;
+                if (available > 0) {
+                    auto e = cuda_copy(out.data(),
+                                       static_cast<const std::byte*>(tensor->data_ptr()) + block * c,
+                                       available, cudaMemcpyDeviceToHost, stream);
+                    if (!e)
+                        return e;
+                }
+                std::fill(out.begin() + available, out.end(), uint8_t{0});
+                return {};
+            };
+            for (auto [tensor, rows] : {std::pair{mrnf->far_field_mask, &dst.far_field_mask},
+                                        std::pair{mrnf->raw_support_mask, &dst.raw_support_mask},
+                                        std::pair{mrnf->flat_class_mask, &dst.flat_class_mask},
+                                        std::pair{mrnf->exchange_free_before_growth, &dst.exchange_free_before_growth}}) {
+                s = copy_mask(tensor, *rows);
+                if (!s)
+                    return s;
+            }
+            if (mrnf->ray_depth_state && mrnf->ray_depth_state->is_valid()) {
+                if (mrnf->ray_depth_state->ndim() != 2 ||
+                    mrnf->ray_depth_state->shape()[1] != lfs::training::ray_depth::kStateStride ||
+                    mrnf->ray_depth_state->dtype() != DataType::Float32)
+                    return std::unexpected("MRNF ray-depth state must be float32 [rows, kStateStride]");
+                const size_t stride = mrnf->ray_depth_state->shape()[1];
+                if (dst.ray_depth_state.empty())
+                    dst.ray_depth_state.resize(c * stride, lfs::training::ray_depth::kUnobserved);
+                const size_t available = base_row < mrnf->ray_depth_state->shape()[0]
+                                             ? std::min(live_rows, mrnf->ray_depth_state->shape()[0] - base_row)
+                                             : 0;
+                if (available > 0) {
+                    s = cuda_copy(dst.ray_depth_state.data(),
+                                  static_cast<const std::byte*>(mrnf->ray_depth_state->data_ptr()) +
+                                      base_row * stride * sizeof(float),
+                                  available * stride * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                    if (!s)
+                        return s;
+                }
+                std::fill(dst.ray_depth_state.begin() + available * stride, dst.ray_depth_state.end(),
+                          lfs::training::ray_depth::kUnobserved);
+            } else if (mrnf->ray_depth_state) {
+                dst.ray_depth_state.clear();
+            }
+            for (size_t i = 0; i < mrnf->temporal_motion_rows.size(); ++i) {
+                const auto* tensor = mrnf->temporal_motion_rows[i];
+                auto& out = dst.temporal_motion_rows[i];
+                if (!tensor || !tensor->is_valid() || tensor->ndim() != 2 ||
+                    tensor->dtype() != DataType::Int32) {
+                    out.clear();
+                    continue;
+                }
+                const size_t stride = tensor->shape()[1];
+                if (out.empty())
+                    out.resize(c * stride);
+                const size_t total_rows = tensor->shape()[0];
+                const size_t available = block * c < total_rows ? std::min(live_rows, total_rows - block * c) : 0;
+                if (available > 0) {
+                    s = cuda_copy(out.data(),
+                                  static_cast<const std::byte*>(tensor->data_ptr()) + block * c * stride * sizeof(int32_t),
+                                  available * stride * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+                    if (!s)
+                        return s;
+                }
+                std::fill(out.begin() + available * stride, out.end(), int32_t{0});
             }
         }
         return {};
@@ -428,6 +630,16 @@ namespace lfs::training::ooc {
         }
         if (!src.free_mask.empty()) {
             s = vector_to_gpu_tensor(src.free_mask.data(), src.free_mask.size(), dst.deleted, row, 1, stream);
+            if (!s)
+                return s;
+        }
+        for (const auto& [source, target] : {
+                 std::pair{&src.shn_lazy_last_step, &dst.shn_lazy_last_step},
+                 std::pair{&src.geom_lazy_last_step, &dst.geom_lazy_last_step}}) {
+            if (source->empty())
+                continue;
+            s = vector_to_gpu_tensor(source->data(), source->size() * sizeof(uint16_t), *target,
+                                     dst_block * c, sizeof(uint16_t), stream);
             if (!s)
                 return s;
         }
@@ -500,6 +712,54 @@ namespace lfs::training::ooc {
                     return s;
             }
         }
+        for (auto [source, target] : {
+                 std::pair{&src.rendered_count, &dst.rendered_count},
+                 std::pair{&src.precomputed_edge_scores, &dst.precomputed_edge_scores},
+                 std::pair{&src.edge_score_sum, &dst.edge_score_sum},
+                 std::pair{&src.edge_view_scores, &dst.edge_view_scores},
+                 std::pair{&src.step_blend_peak, &dst.step_blend_peak}}) {
+            if (source->empty())
+                continue;
+            s = copy_host_to_working(*source, *target, dst_block, c, rows, stream);
+            if (!s)
+                return s;
+        }
+        for (auto [source, target] : {
+                 std::pair{&src.far_field_mask, &dst.far_field_mask},
+                 std::pair{&src.raw_support_mask, &dst.raw_support_mask},
+                 std::pair{&src.flat_class_mask, &dst.flat_class_mask},
+                 std::pair{&src.exchange_free_before_growth, &dst.exchange_free_before_growth}}) {
+            if (source->empty())
+                continue;
+            s = copy_host_to_working(*source, *target, dst_block, c, rows, stream);
+            if (!s)
+                return s;
+        }
+        for (size_t i = 0; i < src.temporal_motion_rows.size(); ++i) {
+            if (src.temporal_motion_rows[i].empty() || !dst.temporal_motion_rows[i].is_valid())
+                continue;
+            s = copy_host_to_working(src.temporal_motion_rows[i], dst.temporal_motion_rows[i],
+                                     dst_block, c, rows, stream);
+            if (!s)
+                return s;
+        }
+        for (auto [source, target] : {
+                 std::pair{&src.exchange_importance_sum, &dst.exchange_importance_sum},
+                 std::pair{&src.exchange_birth, &dst.exchange_birth},
+                 std::pair{&src.exchange_view_count, &dst.exchange_view_count},
+                 std::pair{&src.exchange_window_views, &dst.exchange_window_views}}) {
+            if (source->empty())
+                continue;
+            s = copy_host_to_working(*source, *target, dst_block, c, rows, stream);
+            if (!s)
+                return s;
+        }
+        if (!src.ray_depth_state.empty()) {
+            s = copy_host_to_working(src.ray_depth_state, dst.ray_depth_state, dst_block, c,
+                                     rows, stream);
+            if (!s)
+                return s;
+        }
         return {};
     }
 
@@ -521,11 +781,21 @@ namespace lfs::training::ooc {
         auto rows_copy = [&](const Tensor& src, Tensor& out, size_t src_stride, size_t dst_stride) {
             if (!src.is_valid() || !out.is_valid())
                 return std::expected<void, std::string>{};
+            const size_t source_rows = src.ndim() > 0 ? src.shape()[0] : 0;
+            const size_t available = src_block * c < source_rows
+                                         ? std::min(live_rows, source_rows - src_block * c)
+                                         : 0;
             return cp(src, out, src_block * c * src_stride, dst_block * c * dst_stride,
-                      live_rows * std::min(src_stride, dst_stride));
+                      available * std::min(src_stride, dst_stride));
         };
         const size_t param_bytes = store.fp16_parameters ? sizeof(uint16_t) : sizeof(float);
         auto s = rows_copy(src_data.means_raw(), dst.means, 3 * param_bytes, 3 * param_bytes);
+        if (!s)
+            return s;
+        s = rows_copy(src_opt.lazy_last_step(), dst.shn_lazy_last_step, sizeof(uint16_t), sizeof(uint16_t));
+        if (!s)
+            return s;
+        s = rows_copy(src_opt.geom_last_step(), dst.geom_lazy_last_step, sizeof(uint16_t), sizeof(uint16_t));
         if (!s)
             return s;
         s = rows_copy(src_data.sh0_raw(), dst.sh0, 3 * sizeof(float), 3 * sizeof(float));
@@ -624,17 +894,42 @@ namespace lfs::training::ooc {
             }
         }
         if (mrnf) {
+            for (size_t i = 0; i < mrnf->temporal_motion_rows.size(); ++i) {
+                const auto* src = mrnf->temporal_motion_rows[i];
+                auto& out = dst.temporal_motion_rows[i];
+                if (!src || !src->is_valid() || !out.is_valid() || src->ndim() != 2 ||
+                    src->dtype() != DataType::Int32 || src->shape()[0] == 0)
+                    continue;
+                const size_t row_bytes = src->bytes() / src->shape()[0];
+                s = rows_copy(*src, out, row_bytes, row_bytes);
+                if (!s)
+                    return s;
+            }
             for (auto [src, out] : {std::pair{mrnf->refine_weight_max, &dst.refine_weight_max},
                                     std::pair{mrnf->blend_peak, &dst.blend_peak},
                                     std::pair{mrnf->renders, &dst.renders},
                                     std::pair{mrnf->frozen_mask, &dst.frozen_mask},
+                                    std::pair{mrnf->exchange_importance_sum, &dst.exchange_importance_sum},
+                                    std::pair{mrnf->exchange_birth, &dst.exchange_birth},
+                                    std::pair{mrnf->exchange_view_count, &dst.exchange_view_count},
+                                    std::pair{mrnf->exchange_window_views, &dst.exchange_window_views},
+                                    std::pair{mrnf->ray_depth_state, &dst.ray_depth_state},
+                                    std::pair{mrnf->rendered_count, &dst.rendered_count},
+                                    std::pair{mrnf->precomputed_edge_scores, &dst.precomputed_edge_scores},
+                                    std::pair{mrnf->edge_score_sum, &dst.edge_score_sum},
+                                    std::pair{mrnf->edge_view_scores, &dst.edge_view_scores},
+                                    std::pair{mrnf->step_blend_peak, &dst.step_blend_peak},
+                                    std::pair{mrnf->far_field_mask, &dst.far_field_mask},
+                                    std::pair{mrnf->raw_support_mask, &dst.raw_support_mask},
+                                    std::pair{mrnf->flat_class_mask, &dst.flat_class_mask},
+                                    std::pair{mrnf->exchange_free_before_growth, &dst.exchange_free_before_growth},
                                     std::pair{mrnf->densification_info, &dst.densification_info}}) {
-                if (!src || !src->is_valid())
+                if (!src || !src->is_valid() || !out->is_valid())
                     continue;
                 if (src == mrnf->densification_info && src->ndim() > 1) {
                     const size_t channels = src->shape()[0];
                     const size_t total = src->shape()[1];
-                    const size_t valid_rows = std::min(c, total - base_row);
+                    const size_t valid_rows = base_row < total ? std::min(c, total - base_row) : 0;
                     for (size_t ch = 0; ch < channels; ++ch) {
                         s = cp(*src, *out, (ch * total + base_row) * sizeof(float),
                                ch * rows * sizeof(float) + dst_block * c * sizeof(float), valid_rows * sizeof(float));
@@ -642,9 +937,14 @@ namespace lfs::training::ooc {
                             return s;
                     }
                 } else {
-                    s = rows_copy(*src, *out,
-                                  src == mrnf->frozen_mask ? sizeof(uint8_t) : sizeof(float),
-                                  src == mrnf->frozen_mask ? sizeof(uint8_t) : sizeof(float));
+                    const bool is_mask = src == mrnf->frozen_mask || src == mrnf->far_field_mask ||
+                                         src == mrnf->raw_support_mask || src == mrnf->flat_class_mask ||
+                                         src == mrnf->exchange_free_before_growth;
+                    const size_t row_bytes = src == mrnf->ray_depth_state
+                                                 ? lfs::training::ray_depth::kStateStride * sizeof(float)
+                                             : is_mask ? sizeof(uint8_t)
+                                                       : sizeof(float);
+                    s = rows_copy(*src, *out, row_bytes, row_bytes);
                     if (!s)
                         return s;
                 }
@@ -655,6 +955,7 @@ namespace lfs::training::ooc {
 
     void install_working_set_buffers(WorkingSetBuffers&& b, size_t total_rows,
                                      lfs::core::SplatData& data, AdamOptimizer& opt, MrnfRowViews* mrnf) {
+        opt.set_lazy_adam_enabled(false);
         data.means_raw() = std::move(b.means);
         data.sh0_raw() = std::move(b.sh0);
         data.shN_raw() = std::move(b.shN);
@@ -678,8 +979,8 @@ namespace lfs::training::ooc {
                     st->capacity = total_rows;
                 }
             }
-        opt.lazy_last_step_mutable() = Tensor{};
-        opt.geom_last_step_mutable() = Tensor{};
+        opt.lazy_last_step_mutable() = std::move(b.shn_lazy_last_step);
+        opt.geom_last_step_mutable() = std::move(b.geom_lazy_last_step);
         if (mrnf) {
             if (mrnf->refine_weight_max)
                 *mrnf->refine_weight_max = std::move(b.refine_weight_max);
@@ -693,6 +994,41 @@ namespace lfs::training::ooc {
             }
             if (mrnf->densification_info)
                 *mrnf->densification_info = std::move(b.densification_info);
+            if (mrnf->rendered_count)
+                *mrnf->rendered_count = std::move(b.rendered_count);
+            if (mrnf->precomputed_edge_scores)
+                *mrnf->precomputed_edge_scores = std::move(b.precomputed_edge_scores);
+            if (mrnf->edge_score_sum)
+                *mrnf->edge_score_sum = std::move(b.edge_score_sum);
+            if (mrnf->edge_view_scores)
+                *mrnf->edge_view_scores = std::move(b.edge_view_scores);
+            if (mrnf->step_blend_peak)
+                *mrnf->step_blend_peak = std::move(b.step_blend_peak);
+            if (mrnf->far_field_mask) {
+                *mrnf->far_field_mask = std::move(b.far_field_mask);
+                opt.set_mean_step_far_mask(*mrnf->far_field_mask);
+            }
+            if (mrnf->raw_support_mask)
+                *mrnf->raw_support_mask = std::move(b.raw_support_mask);
+            if (mrnf->flat_class_mask)
+                *mrnf->flat_class_mask = std::move(b.flat_class_mask);
+            if (mrnf->exchange_free_before_growth)
+                *mrnf->exchange_free_before_growth = std::move(b.exchange_free_before_growth);
+            if (mrnf->exchange_importance_sum)
+                *mrnf->exchange_importance_sum = std::move(b.exchange_importance_sum);
+            if (mrnf->exchange_birth)
+                *mrnf->exchange_birth = std::move(b.exchange_birth);
+            if (mrnf->exchange_view_count)
+                *mrnf->exchange_view_count = std::move(b.exchange_view_count);
+            if (mrnf->exchange_window_views)
+                *mrnf->exchange_window_views = std::move(b.exchange_window_views);
+            if (mrnf->ray_depth_state) {
+                *mrnf->ray_depth_state = std::move(b.ray_depth_state);
+                opt.set_ray_depth(*mrnf->ray_depth_state, mrnf->ray_depth_lr);
+            }
+            for (size_t i = 0; i < mrnf->temporal_motion_rows.size(); ++i)
+                if (mrnf->temporal_motion_rows[i])
+                    *mrnf->temporal_motion_rows[i] = std::move(b.temporal_motion_rows[i]);
             if (mrnf->free_mask && mrnf->free_mask->is_valid())
                 *mrnf->free_mask = data.deleted().clone();
         }

@@ -49,7 +49,8 @@ namespace lfs::training::ooc {
     struct LrHistoryEntry {
         int64_t step = 0;
         float lr_means = 0, lr_sh0 = 0, lr_shN = 0, lr_scaling = 0, lr_rotation = 0, lr_opacity = 0;
-        float beta1 = .9f, beta2 = .999f, eps = 1e-8f;
+        double beta1 = .9, beta2 = .999;
+        float eps = 1e-8f;
     };
     // Conservative sum of per-step Adam displacement bounds for a fixed committed ratio.
     inline double compute_geometric_drift_bound(std::span<const LrHistoryEntry> history, int64_t last_step, int64_t current_step, float ratio) {

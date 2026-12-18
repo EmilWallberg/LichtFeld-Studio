@@ -91,18 +91,22 @@ namespace lfs::training::ooc {
                     float* m = p.exp_avg[g];
                     float* v = p.exp_avg_sq[g];
                     const float rate = lr_for(e, g);
-                    if (!param || !m || !v || !(rate > 0.f))
+                    if (!param || !m || !v || (g == 2 && !(rate > 0.f)))
                         continue;
-                    const float b1 = e.beta1, b2 = e.beta2;
+                    const float b1 = static_cast<float>(e.beta1), b2 = static_cast<float>(e.beta2);
                     const int64_t count = ++step_count[g];
-                    const float bc1 = 1.f - powf(b1, static_cast<float>(count));
-                    const float bc2 = 1.f - powf(b2, static_cast<float>(count));
+                    const float bias_correction1_rcp = static_cast<float>(
+                        1.0 / (1.0 - pow(e.beta1, static_cast<double>(count))));
+                    const float bias_correction2_sqrt_rcp = static_cast<float>(
+                        1.0 / sqrt(1.0 - pow(e.beta2, static_cast<double>(count))));
+                    const float step_size = rate * bias_correction1_rcp;
                     const size_t base = row * p.elements_per_row[g];
                     for (size_t d = 0; d < p.elements_per_row[g]; ++d) {
                         const size_t j = base + d;
                         m[j] *= b1;
                         v[j] *= b2;
-                        param[j] -= rate * (m[j] / bc1) / (sqrtf(v[j] / bc2) + e.eps);
+                        const float denom = sqrtf(v[j]) * bias_correction2_sqrt_rcp + e.eps;
+                        param[j] -= step_size * m[j] / denom;
                     }
                 }
             }

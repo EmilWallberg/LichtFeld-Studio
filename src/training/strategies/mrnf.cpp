@@ -1241,6 +1241,25 @@ namespace lfs::training {
                 .frozen_mask = _ooc_frozen_mask.is_valid() ? &_ooc_frozen_mask : nullptr,
                 .free_mask = &_free_mask,
                 .densification_info = &_splat_data->_densification_info,
+                .rendered_count = &_rendered_count,
+                .precomputed_edge_scores = &_precomputed_edge_scores,
+                .edge_score_sum = &_edge_score_sum,
+                .edge_view_scores = &_edge_view_scores,
+                .step_blend_peak = &_step_blend_peak,
+                .far_field_mask = &_far_field_mask,
+                .raw_support_mask = &_raw_support_mask,
+                .flat_class_mask = &_flat_class_mask,
+                .exchange_importance_sum = &_exchange_importance_sum,
+                .exchange_birth = &_exchange_birth,
+                .exchange_view_count = &_exchange_view_count,
+                .exchange_window_views = &_exchange_window_views,
+                .exchange_free_before_growth = &_exchange_free_before_growth,
+                .ray_depth_state = &_ray_depth_state,
+                .temporal_motion_rows = _temporal_motion ? _temporal_motion->row_tensor_views()
+                                                         : std::array<lfs::core::Tensor*, 4>{},
+                .ray_depth_lr = _params && _params->means_lr > 0.0
+                                    ? static_cast<float>(_params->ray_depth_lr * (_mean_lr_unscaled / _params->means_lr))
+                                    : 0.f,
                 .blend_peak_scale = static_cast<float>(_blend_peak_scale),
                 .peak_half_life_steps = static_cast<float>(peak_half_life_steps()),
                 .peak_rows_on = peak_rows_on()};
@@ -2576,7 +2595,7 @@ namespace lfs::training {
 
         const size_t n = _splat_data->size();
         const size_t cap = static_cast<size_t>(_params->max_cap);
-        if (n <= cap)
+        if (active_count() <= cap)
             return;
 
         LOG_INFO("MRNF: count {} exceeds max_cap {}, pruning excess", n, cap);

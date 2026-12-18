@@ -14,6 +14,10 @@ namespace lfs::training::ooc {
         using lfs::core::Device;
         using lfs::core::Tensor;
 
+        constexpr std::uint16_t encode_lazy_step(std::uint32_t step) noexcept {
+            return step == 0u ? 0u : static_cast<std::uint16_t>(1u + ((step - 1u) % 65535u));
+        }
+
         std::vector<float> host_f32(const Tensor& tensor) {
             if (!tensor.is_valid())
                 return {};
@@ -27,6 +31,16 @@ namespace lfs::training::ooc {
             std::vector<uint8_t> result(cpu.numel());
             if (!result.empty())
                 std::memcpy(result.data(), cpu.data_ptr(), result.size());
+            return result;
+        }
+
+        std::vector<int32_t> host_i32(const Tensor& tensor) {
+            if (!tensor.is_valid())
+                return {};
+            auto cpu = tensor.to(Device::CPU).contiguous();
+            std::vector<int32_t> result(cpu.numel());
+            if (!result.empty())
+                std::memcpy(result.data(), cpu.data_ptr(), result.size() * sizeof(int32_t));
             return result;
         }
 
@@ -86,6 +100,7 @@ namespace lfs::training::ooc {
     std::expected<void, std::string> OutOfCoreCoordinator::initialize(
         lfs::core::SplatData& data, AdamOptimizer& optimizer, const MrnfRowViews* mrnf) {
         try {
+            optimizer.set_lazy_adam_enabled(false);
             if (!store_.blocks.empty())
                 return {};
             const size_t n = data.size();
@@ -138,6 +153,43 @@ namespace lfs::training::ooc {
             const auto frozen = initialized(mrnf ? mrnf->frozen_mask : nullptr) ? host_u8(*mrnf->frozen_mask) : std::vector<uint8_t>{};
             const auto free_mask = initialized(mrnf ? mrnf->free_mask : nullptr) ? host_u8(*mrnf->free_mask) : std::vector<uint8_t>{};
             const auto densification = initialized(mrnf ? mrnf->densification_info : nullptr) ? host_f32(*mrnf->densification_info) : std::vector<float>{};
+            const auto rendered_count = initialized(mrnf ? mrnf->rendered_count : nullptr) ? host_f32(*mrnf->rendered_count) : std::vector<float>{};
+            const auto precomputed_edge_scores = initialized(mrnf ? mrnf->precomputed_edge_scores : nullptr) ? host_f32(*mrnf->precomputed_edge_scores) : std::vector<float>{};
+            const auto edge_score_sum = initialized(mrnf ? mrnf->edge_score_sum : nullptr) ? host_f32(*mrnf->edge_score_sum) : std::vector<float>{};
+            const auto edge_view_scores = initialized(mrnf ? mrnf->edge_view_scores : nullptr) ? host_f32(*mrnf->edge_view_scores) : std::vector<float>{};
+            const auto step_blend_peak = initialized(mrnf ? mrnf->step_blend_peak : nullptr) ? host_f32(*mrnf->step_blend_peak) : std::vector<float>{};
+            const auto far_field_mask = initialized(mrnf ? mrnf->far_field_mask : nullptr) ? host_u8(*mrnf->far_field_mask) : std::vector<uint8_t>{};
+            const auto raw_support_mask = initialized(mrnf ? mrnf->raw_support_mask : nullptr) ? host_u8(*mrnf->raw_support_mask) : std::vector<uint8_t>{};
+            const auto flat_class_mask = initialized(mrnf ? mrnf->flat_class_mask : nullptr) ? host_u8(*mrnf->flat_class_mask) : std::vector<uint8_t>{};
+            const auto exchange_free_before_growth = initialized(mrnf ? mrnf->exchange_free_before_growth : nullptr) ? host_u8(*mrnf->exchange_free_before_growth) : std::vector<uint8_t>{};
+            std::array<std::vector<int32_t>, 4> temporal_rows;
+            std::array<size_t, 4> temporal_cells{};
+            if (mrnf) {
+                for (size_t i = 0; i < temporal_rows.size(); ++i) {
+                    const auto* tensor = mrnf->temporal_motion_rows[i];
+                    if (tensor && tensor->is_valid() && tensor->ndim() == 2 && tensor->shape()[0] >= n) {
+                        temporal_cells[i] = tensor->shape()[1];
+                        temporal_rows[i] = host_i32(*tensor);
+                    }
+                }
+            }
+            const auto exchange_importance_sum = initialized(mrnf ? mrnf->exchange_importance_sum : nullptr)
+                                                     ? host_f32(*mrnf->exchange_importance_sum)
+                                                     : std::vector<float>{};
+            const auto exchange_birth = initialized(mrnf ? mrnf->exchange_birth : nullptr)
+                                            ? host_f32(*mrnf->exchange_birth)
+                                            : std::vector<float>{};
+            const auto exchange_view_count = initialized(mrnf ? mrnf->exchange_view_count : nullptr)
+                                                 ? host_f32(*mrnf->exchange_view_count)
+                                                 : std::vector<float>{};
+            const auto exchange_window_views = initialized(mrnf ? mrnf->exchange_window_views : nullptr)
+                                                   ? host_f32(*mrnf->exchange_window_views)
+                                                   : std::vector<float>{};
+            const size_t ray_depth_cells = mrnf && mrnf->ray_depth_state && mrnf->ray_depth_state->is_valid() &&
+                                                   mrnf->ray_depth_state->ndim() == 2
+                                               ? mrnf->ray_depth_state->shape()[1]
+                                               : 0;
+            const auto ray_depth_state = ray_depth_cells ? host_f32(*mrnf->ray_depth_state) : std::vector<float>{};
             size_t densification_channels = 0;
             if (!densification.empty()) {
                 const auto& shape = mrnf->densification_info->shape();
@@ -156,6 +208,37 @@ namespace lfs::training::ooc {
                     block.frozen_mask.resize(block.capacity);
                 if (densification_channels && densification.size() >= n * densification_channels)
                     block.enable_densification_info(densification_channels);
+                if (rendered_count.size() >= n)
+                    block.rendered_count.resize(block.capacity);
+                if (precomputed_edge_scores.size() >= n)
+                    block.precomputed_edge_scores.resize(block.capacity);
+                if (edge_score_sum.size() >= n)
+                    block.edge_score_sum.resize(block.capacity);
+                if (edge_view_scores.size() >= n)
+                    block.edge_view_scores.resize(block.capacity);
+                if (step_blend_peak.size() >= n)
+                    block.step_blend_peak.resize(block.capacity);
+                if (far_field_mask.size() >= n)
+                    block.far_field_mask.resize(block.capacity);
+                if (raw_support_mask.size() >= n)
+                    block.raw_support_mask.resize(block.capacity);
+                if (flat_class_mask.size() >= n)
+                    block.flat_class_mask.resize(block.capacity);
+                if (exchange_free_before_growth.size() >= n)
+                    block.exchange_free_before_growth.resize(block.capacity);
+                if (exchange_importance_sum.size() >= n)
+                    block.exchange_importance_sum.resize(block.capacity);
+                if (exchange_birth.size() >= n)
+                    block.exchange_birth.resize(block.capacity);
+                if (exchange_view_count.size() >= n)
+                    block.exchange_view_count.resize(block.capacity);
+                if (exchange_window_views.size() >= n)
+                    block.exchange_window_views.resize(block.capacity);
+                if (ray_depth_cells && ray_depth_state.size() >= n * ray_depth_cells)
+                    block.ray_depth_state.resize(block.capacity * ray_depth_cells);
+                for (size_t i = 0; i < temporal_rows.size(); ++i)
+                    if (temporal_cells[i] && temporal_rows[i].size() >= n * temporal_cells[i])
+                        block.temporal_motion_rows[i].resize(block.capacity * temporal_cells[i]);
                 const size_t base = static_cast<size_t>(block.id) * store_.block_capacity;
                 for (size_t slot = 0; slot < block.capacity && base + slot < n; ++slot) {
                     const size_t src = permutation[base + slot];
@@ -172,6 +255,39 @@ namespace lfs::training::ooc {
                     for (size_t ch = 0; ch < block.densification_channels; ++ch)
                         block.densification_info[ch * block.capacity + slot] =
                             densification[ch * n + src];
+                    if (!block.rendered_count.empty())
+                        block.rendered_count[slot] = rendered_count[src];
+                    if (!block.precomputed_edge_scores.empty())
+                        block.precomputed_edge_scores[slot] = precomputed_edge_scores[src];
+                    if (!block.edge_score_sum.empty())
+                        block.edge_score_sum[slot] = edge_score_sum[src];
+                    if (!block.edge_view_scores.empty())
+                        block.edge_view_scores[slot] = edge_view_scores[src];
+                    if (!block.step_blend_peak.empty())
+                        block.step_blend_peak[slot] = step_blend_peak[src];
+                    if (!block.far_field_mask.empty())
+                        block.far_field_mask[slot] = far_field_mask[src];
+                    if (!block.raw_support_mask.empty())
+                        block.raw_support_mask[slot] = raw_support_mask[src];
+                    if (!block.flat_class_mask.empty())
+                        block.flat_class_mask[slot] = flat_class_mask[src];
+                    if (!block.exchange_free_before_growth.empty())
+                        block.exchange_free_before_growth[slot] = exchange_free_before_growth[src];
+                    if (!block.exchange_importance_sum.empty())
+                        block.exchange_importance_sum[slot] = exchange_importance_sum[src];
+                    if (!block.exchange_birth.empty())
+                        block.exchange_birth[slot] = exchange_birth[src];
+                    if (!block.exchange_view_count.empty())
+                        block.exchange_view_count[slot] = exchange_view_count[src];
+                    if (!block.exchange_window_views.empty())
+                        block.exchange_window_views[slot] = exchange_window_views[src];
+                    for (size_t i = 0; i < temporal_rows.size(); ++i)
+                        if (!block.temporal_motion_rows[i].empty())
+                            std::copy_n(temporal_rows[i].data() + src * temporal_cells[i], temporal_cells[i],
+                                        block.temporal_motion_rows[i].data() + slot * temporal_cells[i]);
+                    for (size_t cell = 0; cell < ray_depth_cells; ++cell)
+                        block.ray_depth_state[slot * ray_depth_cells + cell] =
+                            ray_depth_state[src * ray_depth_cells + cell];
                 }
             }
             directory_ = BlockDirectory{};
@@ -212,10 +328,8 @@ namespace lfs::training::ooc {
         store_ = std::move(*loaded);
         config_.block_capacity = store_.block_capacity;
         directory_ = BlockDirectory{};
-        for (auto& block : store_.blocks) {
-            block.recompute_exact_bounds();
+        for (auto& block : store_.blocks)
             directory_.update(visibility_entry(block));
-        }
         resident_blocks_.clear();
         gpu_row_to_id_.clear();
         rebuild_resident_maps();
@@ -532,8 +646,159 @@ namespace lfs::training::ooc {
                 history.push_back(entry);
         if (history.size() != static_cast<size_t>(target_step - block.last_step))
             return std::unexpected("learning-rate history is incomplete for block catch-up");
+        const bool per_step_codec = block.shn_mode == ShNCodecMode::Q16 ||
+                                    std::any_of(block.moment_modes.begin(), block.moment_modes.end(),
+                                                [](MomentCodecMode mode) { return mode != MomentCodecMode::Fp32; });
+        const auto quantize_joint_moments = [&] {
+            for (size_t g = 0; g < 6; ++g) {
+                if (block.moment_modes[g] == MomentCodecMode::Fp32)
+                    continue;
+                auto& m = block.moments[g];
+                for (size_t row = 0; row < n; ++row)
+                    for (size_t c = 0; c < moment_cells[g]; ++c) {
+                        const size_t stored = row * moment_cells[g] + c;
+                        const size_t compact = row * cells[g] + c;
+                        stored_means[g][stored] = c < cells[g] ? means[g][compact] : 0.f;
+                        stored_variances[g][stored] = c < cells[g] ? variances[g][compact] : 0.f;
+                    }
+                const bool is16 = block.moment_modes[g] == MomentCodecMode::Joint16;
+                for (size_t sub = 0; sub < n / kCodecSubBlockSize; ++sub) {
+                    const size_t first = sub * kCodecSubBlockSize;
+                    auto mspan = std::span(stored_means[g]).subspan(first * moment_cells[g], kCodecSubBlockSize * moment_cells[g]);
+                    auto vspan = std::span(stored_variances[g]).subspan(first * moment_cells[g], kCodecSubBlockSize * moment_cells[g]);
+                    float bounds[4];
+                    if (is16)
+                        joint_adam::Codec16::reduce_bounds(mspan.data(), vspan.data(), mspan.size(), bounds);
+                    else
+                        joint_adam::Codec8::reduce_bounds(mspan.data(), vspan.data(), mspan.size(), bounds);
+                    std::copy_n(bounds, 4, m.joint_bounds.data() + sub * 4);
+                    for (size_t row = first; row < first + kCodecSubBlockSize; ++row)
+                        for (size_t c = 0; c < moment_cells[g]; ++c) {
+                            const size_t idx = block.moment_index(g, row, c);
+                            const size_t value = row * moment_cells[g] + c;
+                            if (is16)
+                                joint_adam::Codec16::encode_g1g2(reinterpret_cast<uint8_t*>(m.joint16.data()), idx,
+                                                                 stored_means[g][value], stored_variances[g][value],
+                                                                 bounds[0], bounds[1], bounds[2], bounds[3]);
+                            else
+                                joint_adam::Codec8::encode_g1g2(reinterpret_cast<uint8_t*>(m.joint8.data()), idx,
+                                                                stored_means[g][value], stored_variances[g][value],
+                                                                bounds[0], bounds[1], bounds[2], bounds[3]);
+                        }
+                    for (size_t row = first; row < first + kCodecSubBlockSize; ++row)
+                        for (size_t c = 0; c < moment_cells[g]; ++c) {
+                            const size_t idx = block.moment_index(g, row, c);
+                            const size_t value = row * moment_cells[g] + c;
+                            float decoded_mean, decoded_variance;
+                            if (is16)
+                                joint_adam::Codec16::decode_g1g2(reinterpret_cast<const uint8_t*>(m.joint16.data()), idx,
+                                                                 bounds[0], bounds[1], bounds[2], bounds[3],
+                                                                 decoded_mean, decoded_variance);
+                            else
+                                joint_adam::Codec8::decode_g1g2(reinterpret_cast<const uint8_t*>(m.joint8.data()), idx,
+                                                                bounds[0], bounds[1], bounds[2], bounds[3],
+                                                                decoded_mean, decoded_variance);
+                            stored_means[g][value] = decoded_mean;
+                            stored_variances[g][value] = decoded_variance;
+                            if (c < cells[g]) {
+                                means[g][row * cells[g] + c] = decoded_mean;
+                                variances[g][row * cells[g] + c] = decoded_variance;
+                            }
+                        }
+                }
+            }
+        };
+        const auto quantize_shn_values = [&] {
+            for (size_t sub = 0; sub < n / kCodecSubBlockSize; ++sub) {
+                const size_t first = sub * kCodecSubBlockSize;
+                std::vector<float> vals;
+                vals.reserve(kCodecSubBlockSize * cells[2]);
+                for (size_t row = first; row < first + kCodecSubBlockSize; ++row)
+                    if (!block.free_mask[row])
+                        vals.insert(vals.end(), params[2].begin() + row * cells[2],
+                                    params[2].begin() + (row + 1) * cells[2]);
+                float bounds[2];
+                sh_value::Codec16::reduce_bounds(vals.data(), vals.size(), bounds);
+                block.shN_bounds[sub * 2] = bounds[0];
+                block.shN_bounds[sub * 2 + 1] = bounds[1];
+                for (size_t row = first; row < first + kCodecSubBlockSize; ++row)
+                    for (size_t c = 0; c < cells[2]; ++c) {
+                        const size_t idx = ((row / 32) * cells[2] + c) * 32 + row % 32;
+                        const auto code = sh_value::Codec16::encode(params[2][row * cells[2] + c], bounds[0], bounds[1]);
+                        block.shN_q16[idx] = code;
+                        params[2][row * cells[2] + c] = sh_value::Codec16::decode(code, bounds[0], bounds[1]);
+                    }
+            }
+        };
         try {
-            launch_ooc_lazy_catchup(p, history, store_.decay_history_, stream);
+            if (per_step_codec) {
+                for (const auto& entry : history) {
+                    p.last_step = entry.step;
+                    p.current_step = entry.step + 1;
+                    launch_ooc_lazy_catchup(p, std::span(&entry, 1), store_.decay_history_, stream);
+                    for (size_t g = 0; g < 6; ++g) {
+                        if (block.moment_modes[g] == MomentCodecMode::Fp32)
+                            continue;
+                        e = cudaMemcpyAsync(means[g].data(), dm[g], means[g].size() * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream);
+                        if (e != cudaSuccess)
+                            return std::unexpected(cudaGetErrorString(e));
+                        e = cudaMemcpyAsync(variances[g].data(), dv[g], variances[g].size() * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream);
+                        if (e != cudaSuccess)
+                            return std::unexpected(cudaGetErrorString(e));
+                    }
+                    if (block.shn_mode == ShNCodecMode::Q16) {
+                        e = cudaMemcpyAsync(params[2].data(), dp[2], params[2].size() * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream);
+                        if (e != cudaSuccess)
+                            return std::unexpected(cudaGetErrorString(e));
+                    }
+                    e = cudaStreamSynchronize(stream);
+                    if (e != cudaSuccess)
+                        return std::unexpected(cudaGetErrorString(e));
+                    quantize_joint_moments();
+                    if (block.shn_mode == ShNCodecMode::Q16)
+                        quantize_shn_values();
+                    for (size_t g = 0; g < 6; ++g) {
+                        if (block.moment_modes[g] == MomentCodecMode::Fp32)
+                            continue;
+                        e = cudaMemcpyAsync(dm[g], means[g].data(), means[g].size() * sizeof(float),
+                                            cudaMemcpyHostToDevice, stream);
+                        if (e != cudaSuccess)
+                            return std::unexpected(cudaGetErrorString(e));
+                        e = cudaMemcpyAsync(dv[g], variances[g].data(), variances[g].size() * sizeof(float),
+                                            cudaMemcpyHostToDevice, stream);
+                        if (e != cudaSuccess)
+                            return std::unexpected(cudaGetErrorString(e));
+                    }
+                    if (block.shn_mode == ShNCodecMode::Q16) {
+                        e = cudaMemcpyAsync(dp[2], params[2].data(), params[2].size() * sizeof(float),
+                                            cudaMemcpyHostToDevice, stream);
+                        if (e != cudaSuccess)
+                            return std::unexpected(cudaGetErrorString(e));
+                    }
+                    e = cudaStreamSynchronize(stream);
+                    if (e != cudaSuccess)
+                        return std::unexpected(cudaGetErrorString(e));
+                    const float rates[] = {entry.lr_means, entry.lr_sh0, entry.lr_shN,
+                                           entry.lr_scaling, entry.lr_rotation, entry.lr_opacity};
+                    for (size_t g = 0; g < 6; ++g)
+                        if (cells[g] && (g != 2 || (block.sh_degree > 0 && rates[g] > 0.f))) {
+                            ++block.param_step_count[g];
+                            p.param_step_count[g] = block.param_step_count[g];
+                        }
+                }
+            } else {
+                launch_ooc_lazy_catchup(p, history, store_.decay_history_, stream);
+                for (const auto& entry : history) {
+                    const float rates[] = {entry.lr_means, entry.lr_sh0, entry.lr_shN,
+                                           entry.lr_scaling, entry.lr_rotation, entry.lr_opacity};
+                    for (size_t g = 0; g < 6; ++g)
+                        if (cells[g] && (g != 2 || (block.sh_degree > 0 && rates[g] > 0.f)))
+                            ++block.param_step_count[g];
+                }
+            }
         } catch (const std::exception& e) {
             return std::unexpected(e.what());
         }
@@ -594,6 +859,13 @@ namespace lfs::training::ooc {
                     stored_means[g][stored] = means[g][compact];
                     stored_variances[g][stored] = variances[g][compact];
                 }
+            if (g == 2)
+                for (size_t r = 0; r < n; ++r) {
+                    std::fill(stored_means[g].begin() + r * moment_cells[g] + cells[g],
+                              stored_means[g].begin() + (r + 1) * moment_cells[g], 0.f);
+                    std::fill(stored_variances[g].begin() + r * moment_cells[g] + cells[g],
+                              stored_variances[g].begin() + (r + 1) * moment_cells[g], 0.f);
+                }
             if (block.moment_modes[g] == MomentCodecMode::Fp32) {
                 m.exp_avg = std::move(stored_means[g]);
                 m.exp_avg_sq = std::move(stored_variances[g]);
@@ -621,11 +893,22 @@ namespace lfs::training::ooc {
                     }
             }
         }
-        for (const auto& entry : history) {
-            const float rates[] = {entry.lr_means, entry.lr_sh0, entry.lr_shN, entry.lr_scaling, entry.lr_rotation, entry.lr_opacity};
-            for (size_t g = 0; g < 6; ++g)
-                if (cells[g] && (g != 2 || block.sh_degree > 0) && rates[g] > 0.f)
-                    ++block.param_step_count[g];
+        if (!per_step_codec)
+            for (const auto& entry : history) {
+                const float rates[] = {entry.lr_means, entry.lr_sh0, entry.lr_shN, entry.lr_scaling, entry.lr_rotation, entry.lr_opacity};
+                for (size_t g = 0; g < 6; ++g)
+                    if (cells[g] && (g != 2 || (block.sh_degree > 0 && rates[g] > 0.f)))
+                        ++block.param_step_count[g];
+            }
+        const auto caught_up_step = encode_lazy_step(static_cast<std::uint32_t>(target_step));
+        for (size_t row = 0; row < n; ++row) {
+            if ((!block.free_mask.empty() && block.free_mask[row]) ||
+                (!block.frozen_mask.empty() && block.frozen_mask[row]))
+                continue;
+            if (!block.shn_lazy_last_step.empty())
+                block.shn_lazy_last_step[row] = caught_up_step;
+            if (!block.geom_lazy_last_step.empty())
+                block.geom_lazy_last_step[row] = caught_up_step;
         }
         block.last_step = target_step;
         return {};

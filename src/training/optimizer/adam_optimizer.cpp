@@ -1321,7 +1321,7 @@ namespace lfs::training {
 
         fused.enabled = fused.means.enabled || fused.sh0.enabled || fused.shN.enabled ||
                         fused.scaling.enabled || fused.rotation.enabled || fused.opacity.enabled;
-        if (fused.enabled && splat_data_.size() > 0) {
+        if (fused.enabled && splat_data_.size() > 0 && lazy_adam_enabled_) {
             const size_t n_live = static_cast<size_t>(splat_data_.size());
             fused.lazy_last_step = ensure_lazy_last_step(n_live, execution_stream);
             fused.lazy_last_step_n = static_cast<int>(n_live);

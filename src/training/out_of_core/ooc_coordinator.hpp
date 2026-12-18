@@ -9,6 +9,7 @@
 #include "windowed_camera_sampler.hpp"
 #include "working_set_selector.hpp"
 
+#include <array>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -25,6 +26,22 @@ namespace lfs::training::ooc {
         lfs::core::Tensor* frozen_mask = nullptr;
         lfs::core::Tensor* free_mask = nullptr;
         lfs::core::Tensor* densification_info = nullptr;
+        lfs::core::Tensor* rendered_count = nullptr;
+        lfs::core::Tensor* precomputed_edge_scores = nullptr;
+        lfs::core::Tensor* edge_score_sum = nullptr;
+        lfs::core::Tensor* edge_view_scores = nullptr;
+        lfs::core::Tensor* step_blend_peak = nullptr;
+        lfs::core::Tensor* far_field_mask = nullptr;
+        lfs::core::Tensor* raw_support_mask = nullptr;
+        lfs::core::Tensor* flat_class_mask = nullptr;
+        lfs::core::Tensor* exchange_importance_sum = nullptr;
+        lfs::core::Tensor* exchange_birth = nullptr;
+        lfs::core::Tensor* exchange_view_count = nullptr;
+        lfs::core::Tensor* exchange_window_views = nullptr;
+        lfs::core::Tensor* exchange_free_before_growth = nullptr;
+        lfs::core::Tensor* ray_depth_state = nullptr;
+        std::array<lfs::core::Tensor*, 4> temporal_motion_rows{};
+        float ray_depth_lr = 0.f;
         float blend_peak_scale = 1.f;
         float peak_half_life_steps = 800.f;
         bool peak_rows_on = false;

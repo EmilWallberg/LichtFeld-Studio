@@ -11429,8 +11429,8 @@ namespace lfs::training {
                                         .lr_scaling = static_cast<float>(adam.get_param_lr(ParamType::Scaling)),
                                         .lr_rotation = static_cast<float>(adam.get_param_lr(ParamType::Rotation)),
                                         .lr_opacity = static_cast<float>(adam.get_param_lr(ParamType::Opacity)),
-                                        .beta1 = static_cast<float>(config.beta1),
-                                        .beta2 = static_cast<float>(config.beta2),
+                                        .beta1 = config.beta1,
+                                        .beta2 = config.beta2,
                                         .eps = static_cast<float>(config.eps)});
                                 }
                                 strategy_->step(iter);

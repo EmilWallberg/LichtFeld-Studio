@@ -149,6 +149,13 @@ namespace lfs::training {
 
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);
+        void set_lazy_adam_enabled(bool enabled) noexcept {
+            lazy_adam_enabled_ = enabled;
+            if (!enabled) {
+                lazy_last_step_ = {};
+                geom_last_step_ = {};
+            }
+        }
         FastGSFusedAdamState prepare_fastgs_fused_adam(int iteration, cudaStream_t execution_stream = nullptr);
         void commit_fastgs_fused_adam(int iteration);
         void set_frozen_mask(lfs::core::Tensor mask);
@@ -257,7 +264,9 @@ namespace lfs::training {
         // Control notifications for external mutations
         void reset_state(ParamType type);
         [[nodiscard]] lfs::core::Tensor& lazy_last_step_mutable() noexcept { return lazy_last_step_; }
+        [[nodiscard]] const lfs::core::Tensor& lazy_last_step() const noexcept { return lazy_last_step_; }
         [[nodiscard]] lfs::core::Tensor& geom_last_step_mutable() noexcept { return geom_last_step_; }
+        [[nodiscard]] const lfs::core::Tensor& geom_last_step() const noexcept { return geom_last_step_; }
 
         /// Telemetry: times the capacity=0 / no-headroom slow grow path has fired
         /// (process-wide). Loud LOG_WARN is emitted at each site; tests assert this counter.
@@ -303,6 +312,7 @@ namespace lfs::training {
         // for exact closed-form lazy Adam catch-up on sparse updates.
         lfs::core::Tensor lazy_last_step_;
         lfs::core::Tensor geom_last_step_;
+        bool lazy_adam_enabled_ = true;
         size_t lazy_reserved_capacity_ = 0;
         std::uint32_t last_shn_committed_step_ = 0u;
         std::uint32_t last_geom_committed_step_ = 0u;

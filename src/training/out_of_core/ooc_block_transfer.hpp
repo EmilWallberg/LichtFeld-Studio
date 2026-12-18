@@ -29,6 +29,23 @@ namespace lfs::training::ooc {
         lfs::core::Tensor renders;
         lfs::core::Tensor frozen_mask;
         lfs::core::Tensor densification_info;
+        lfs::core::Tensor rendered_count;
+        lfs::core::Tensor precomputed_edge_scores;
+        lfs::core::Tensor edge_score_sum;
+        lfs::core::Tensor edge_view_scores;
+        lfs::core::Tensor step_blend_peak;
+        lfs::core::Tensor far_field_mask;
+        lfs::core::Tensor raw_support_mask;
+        lfs::core::Tensor flat_class_mask;
+        lfs::core::Tensor exchange_importance_sum;
+        lfs::core::Tensor exchange_birth;
+        lfs::core::Tensor exchange_view_count;
+        lfs::core::Tensor exchange_window_views;
+        lfs::core::Tensor exchange_free_before_growth;
+        lfs::core::Tensor ray_depth_state;
+        std::array<lfs::core::Tensor, 4> temporal_motion_rows;
+        lfs::core::Tensor shn_lazy_last_step;
+        lfs::core::Tensor geom_lazy_last_step;
     };
 
     std::expected<WorkingSetBuffers, std::string> allocate_working_set_buffers(
