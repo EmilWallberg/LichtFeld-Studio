@@ -6407,7 +6407,7 @@ namespace lfs::training {
             clear_prepared_project_request();
             return;
         }
-        const auto checkpoint_params =
+        auto checkpoint_params =
             params_for_project_snapshot();
         const std::array<cudaStream_t, 3>
             mutating_streams{

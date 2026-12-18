@@ -105,7 +105,7 @@ namespace lfs::training::ooc {
                 const auto* state = optimizer.get_state(kParamTypes[g]);
                 modes[g] = state && state->is_joint()
                                ? (state->joint_bits == 8 ? MomentCodecMode::Joint8 : MomentCodecMode::Joint16)
-                               : MomentCodecMode::Fp32;
+                               : (g == 2 ? MomentCodecMode::Joint8 : MomentCodecMode::Joint16);
             }
             const ShNCodecMode shn_mode = data.shN_value_quantized() ? ShNCodecMode::Q16 : ShNCodecMode::Fp32;
             std::vector<size_t> permutation;
@@ -331,7 +331,7 @@ namespace lfs::training::ooc {
             params.means = static_cast<const float*>(data.means_raw().data_ptr());
             params.scaling = static_cast<const float*>(data.scaling_raw().data_ptr());
             params.opacity_raw = static_cast<const float*>(data.opacity_raw().data_ptr());
-            params.free_mask = data.has_deleted_mask()
+            params.free_mask = data.deleted().is_valid()
                                    ? static_cast<const uint8_t*>(data.deleted().data_ptr())
                                    : nullptr;
             params.num_blocks = resident_blocks_.size();
@@ -646,6 +646,8 @@ namespace lfs::training::ooc {
             std::vector<BlockId> next = selection.keep;
             next.insert(next.end(), selection.hydrate.begin(), selection.hydrate.end());
             std::sort(next.begin(), next.end());
+            if (!optimizer.get_state(ParamType::Means))
+                optimizer.allocate_gradients();
             auto allocated = allocate_working_set_buffers(next.size(), store_.block_capacity, store_, data, optimizer, mrnf);
             if (!allocated)
                 return std::unexpected(allocated.error());
@@ -678,9 +680,10 @@ namespace lfs::training::ooc {
                     int64_t hydrated_step = 0;
                     for (BlockId id : selection.hydrate)
                         hydrated_step = std::max(hydrated_step, store_.blocks[id].param_step_count[g]);
-                    if (auto* state = optimizer.get_state_mutable(kParamTypes[g]))
-                        state->step_count = std::max(state->step_count, hydrated_step);
                     store_.param_step_count[g] = std::max(store_.param_step_count[g], hydrated_step);
+                    // Adam bias correction is global per parameter group, not per hydrated block.
+                    if (auto* state = optimizer.get_state_mutable(kParamTypes[g]))
+                        state->step_count = std::max(state->step_count, store_.param_step_count[g]);
                 }
             }
             store_.global_step_ = std::max(store_.global_step_, current_step);
@@ -724,6 +727,8 @@ namespace lfs::training::ooc {
         if (!committed)
             return committed;
         try {
+            if (!optimizer.get_state(ParamType::Means))
+                optimizer.allocate_gradients();
             for (auto& block : store_.blocks) {
                 auto caught_up = catch_up_block_on_gpu(block, current_step, mrnf, stream);
                 if (!caught_up)

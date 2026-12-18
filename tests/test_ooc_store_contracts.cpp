@@ -194,7 +194,7 @@ TEST(OutOfCoreStoreContracts, GeometricDriftUpperBoundsZeroGradientAdam) {
                     constexpr double eps = 1e-8;
                     for (int j = 1; j <= k; ++j) {
                         LrHistoryEntry e;
-                        e.step = j - 1;
+                        e.step = j;
                         e.lr_means = lr;
                         e.beta1 = b1;
                         e.beta2 = b2;

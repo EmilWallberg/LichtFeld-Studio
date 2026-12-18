@@ -451,7 +451,7 @@ namespace lfs::training::ooc {
                 if (!s)
                     return s;
             }
-            if (!m.joint_bounds.empty()) {
+            if (!m.joint_bounds.empty() && dst.joint_bounds[g].is_valid()) {
                 const size_t bounds_block_bytes = (c / 256) * 4 * sizeof(float);
                 s = cuda_copy(static_cast<std::byte*>(dst.joint_bounds[g].data_ptr()) +
                                   dst_block * bounds_block_bytes,
@@ -614,7 +614,7 @@ namespace lfs::training::ooc {
                                     std::pair{mrnf->renders, &dst.renders},
                                     std::pair{mrnf->frozen_mask, &dst.frozen_mask},
                                     std::pair{mrnf->densification_info, &dst.densification_info}}) {
-                if (!src)
+                if (!src || !src->is_valid())
                     continue;
                 if (src == mrnf->densification_info && src->ndim() > 1) {
                     const size_t channels = src->shape()[0];

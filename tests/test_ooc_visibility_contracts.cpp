@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "block_directory.hpp"
-#include "windowed_camera_sampler.hpp"
-#include "working_set_selector.hpp"
+#include "out_of_core/block_directory.hpp"
+#include "out_of_core/windowed_camera_sampler.hpp"
+#include "out_of_core/working_set_selector.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

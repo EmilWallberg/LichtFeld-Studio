@@ -1256,6 +1256,10 @@ add_executable(lichtfeld_tests ${TEST_SOURCES})
 add_test(NAME lichtfeld.ooc_equivalence_contracts
     COMMAND $<TARGET_FILE:lichtfeld_tests> --gtest_filter=OutOfCoreEquivalenceContracts.*)
 set_tests_properties(lichtfeld.ooc_equivalence_contracts PROPERTIES LABELS "gpu;ooc" TIMEOUT 120)
+if(WIN32)
+    set_tests_properties(lichtfeld.ooc_equivalence_contracts PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_BINARY_DIR}")
+endif()
 
 # test_assert_hardening.cpp includes the generated ABI header directly. Ensure
 # the build-time tripwire has run before this target starts compiling.

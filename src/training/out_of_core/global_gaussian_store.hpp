@@ -36,8 +36,8 @@ namespace lfs::training::ooc {
         size_t block_capacity = kDefaultBlockCapacity;
         int sh_degree = 0;
         ShNCodecMode shn_mode = ShNCodecMode::Fp32;
-        MomentCodecMode moment_mode = MomentCodecMode::Fp32;
-        void initialize_from_host_soa(const HostGaussianSoA&, int degree, size_t capacity = kDefaultBlockCapacity, ShNCodecMode shn = ShNCodecMode::Fp32, MomentCodecMode moments = MomentCodecMode::Fp32, bool morton_sort = false, std::vector<size_t>* out_permutation = nullptr);
+        MomentCodecMode moment_mode = MomentCodecMode::Joint16;
+        void initialize_from_host_soa(const HostGaussianSoA&, int degree, size_t capacity = kDefaultBlockCapacity, ShNCodecMode shn = ShNCodecMode::Fp32, MomentCodecMode moments = MomentCodecMode::Joint16, bool morton_sort = false, std::vector<size_t>* out_permutation = nullptr);
         void initialize_from_host_soa(const HostGaussianSoA&, int degree, size_t capacity, ShNCodecMode shn, std::array<MomentCodecMode, 6> moments, bool morton_sort = false, std::vector<size_t>* out_permutation = nullptr);
         std::vector<GaussianId> allocate_new_slots(size_t count, BlockId preferred_block = kInvalidBlockId);
         bool soft_delete(GaussianId);

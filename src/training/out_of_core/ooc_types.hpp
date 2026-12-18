@@ -55,9 +55,9 @@ namespace lfs::training::ooc {
     inline double compute_geometric_drift_bound(std::span<const LrHistoryEntry> history, int64_t last_step, int64_t current_step, float ratio) {
         double bound = 0.0;
         for (const auto& e : history) {
-            if (e.step < last_step || e.step >= current_step)
+            if (e.step <= last_step || e.step > current_step)
                 continue;
-            const int64_t j = e.step - last_step + 1;
+            const int64_t j = e.step - last_step;
             const double b1 = e.beta1, b2 = e.beta2;
             if (j <= 0 || b1 < 0 || b1 >= 1 || b2 < 0 || b2 >= 1)
                 continue;
