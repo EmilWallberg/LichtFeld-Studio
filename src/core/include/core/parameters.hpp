@@ -318,6 +318,15 @@ namespace lfs::core {
             float init_opacity = 0.5f;
             float init_scaling = 0.1f;
             int max_cap = 1000000;
+            bool out_of_core = false;
+            size_t ooc_block_capacity = 4096;
+            size_t ooc_working_set_budget_blocks = 0;
+            size_t ooc_camera_window_size = 16;
+            size_t ooc_steps_per_window = 16;
+            float ooc_fov_margin_rad = 0.05f;
+            float ooc_opacity_cull_threshold = 0.005f;
+            bool ooc_allow_approx_drop = false;
+            std::string ooc_checkpoint_dir;
 
             std::vector<size_t> eval_steps = {7'000, 30'000}; // Steps to evaluate the model
             std::vector<size_t> save_steps = {7'000, 30'000}; // Steps at which to save the project (project.licht)

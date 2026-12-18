@@ -110,6 +110,15 @@ set(TRAINING_NEW_SOURCES
     strategies/blob_seeding.cpp
     strategies/strategy_factory.cpp
     strategies/improved_gs_plus.cpp
+    out_of_core/storage_block.cpp
+    out_of_core/global_gaussian_store.cpp
+    out_of_core/external_store_checkpoint.cpp
+    out_of_core/block_directory.cpp
+    out_of_core/working_set_selector.cpp
+    out_of_core/windowed_camera_sampler.cpp
+    out_of_core/ooc_coordinator.cpp
+    out_of_core/ooc_block_transfer.cpp
+    out_of_core/ooc_lazy_catchup.cu
     rasterization/fast_rasterizer.cpp
     rasterization/gsplat_rasterizer.cpp
     rasterization/pop_scores.cpp

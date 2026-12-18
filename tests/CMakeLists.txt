@@ -34,6 +34,25 @@ endif()
 
 # Find GTest
 find_package(GTest CONFIG REQUIRED)
+# Out-of-core storage and visibility contract tests.
+foreach(_ooc_test IN ITEMS store visibility)
+    add_executable(lichtfeld_ooc_${_ooc_test}_contracts test_ooc_${_ooc_test}_contracts.cpp)
+    target_compile_features(lichtfeld_ooc_${_ooc_test}_contracts PRIVATE cxx_std_23)
+    target_include_directories(lichtfeld_ooc_${_ooc_test}_contracts PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/training)
+    target_link_libraries(lichtfeld_ooc_${_ooc_test}_contracts PRIVATE
+        lfs_training GTest::gtest_main)
+    add_test(NAME lichtfeld.ooc_${_ooc_test}_contracts COMMAND lichtfeld_ooc_${_ooc_test}_contracts)
+    set_tests_properties(lichtfeld.ooc_${_ooc_test}_contracts PROPERTIES LABELS "cpu;ooc" TIMEOUT 60)
+endforeach()
+add_executable(lichtfeld_ooc_lazy_catchup_contracts test_ooc_lazy_catchup_contracts.cu)
+target_compile_features(lichtfeld_ooc_lazy_catchup_contracts PRIVATE cxx_std_23)
+target_include_directories(lichtfeld_ooc_lazy_catchup_contracts PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/training)
+target_link_libraries(lichtfeld_ooc_lazy_catchup_contracts PRIVATE
+    lfs_training GTest::gtest_main CUDA::cudart)
+add_test(NAME lichtfeld.ooc_lazy_catchup_contracts COMMAND lichtfeld_ooc_lazy_catchup_contracts)
+set_tests_properties(lichtfeld.ooc_lazy_catchup_contracts PROPERTIES LABELS "gpu;ooc" TIMEOUT 120)
 add_executable(lichtfeld_camera_selection_tests test_camera_selection_algorithms.cpp)
 target_compile_features(lichtfeld_camera_selection_tests PRIVATE cxx_std_23)
 target_include_directories(lichtfeld_camera_selection_tests PRIVATE
@@ -730,6 +749,7 @@ set(POPSPA_TEST_FILES
 set(TEST_FILES
     test_splat_preview.cpp
     test_training_hook_context.cpp
+    test_ooc_equivalence_contracts.cpp
     licht_test_support.cpp
     test_assert_hardening.cpp
     test_cuda_error.cpp
@@ -1233,6 +1253,13 @@ list(APPEND TEST_SOURCES
 
 # Create test executable
 add_executable(lichtfeld_tests ${TEST_SOURCES})
+add_test(NAME lichtfeld.ooc_equivalence_contracts
+    COMMAND $<TARGET_FILE:lichtfeld_tests> --gtest_filter=OutOfCoreEquivalenceContracts.*)
+set_tests_properties(lichtfeld.ooc_equivalence_contracts PROPERTIES LABELS "gpu;ooc" TIMEOUT 120)
+if(WIN32)
+    set_tests_properties(lichtfeld.ooc_equivalence_contracts PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_BINARY_DIR}")
+endif()
 
 # test_assert_hardening.cpp includes the generated ABI header directly. Ensure
 # the build-time tripwire has run before this target starts compiling.

@@ -12,11 +12,14 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/scheduler.hpp"
 #include "strategy_utils.hpp"
+#include "training/out_of_core/ooc_coordinator.hpp"
 #include <cassert>
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <thread>
+#include <utility>
 
 namespace lfs::training::sh_value {
     class ShNMutationBatch;
@@ -94,6 +97,11 @@ namespace lfs::training {
         MRNF(MRNF&&) = delete;
         MRNF& operator=(MRNF&&) = delete;
 
+        void set_topology_hook(ooc::ITopologyHook* hook) { topology_hook_ = hook; }
+        [[nodiscard]] ooc::MrnfRowViews get_ooc_row_views();
+        [[nodiscard]] std::optional<ooc::DecayEpoch> consume_last_decay_epoch() {
+            return std::exchange(last_decay_epoch_, std::nullopt);
+        }
         void initialize(const lfs::core::param::OptimizationParameters& optimParams) override;
         void pre_step(int iter, RenderOutput& render_output) override;
         void post_render(int iter, RenderOutput& render_output) override;
@@ -334,6 +342,8 @@ namespace lfs::training {
             lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 
+        ooc::ITopologyHook* topology_hook_ = nullptr;
+        std::optional<ooc::DecayEpoch> last_decay_epoch_;
         std::unique_ptr<AdamOptimizer> _optimizer;
         std::unique_ptr<ExponentialLR> _scheduler;
         lfs::core::SplatData* _splat_data = nullptr;
@@ -372,9 +382,10 @@ namespace lfs::training {
         int _exchange_windows = 0;                      // windows in the current importance memory
 
         // Peak rows of the retire quota and keep covered; transient (fresh after a resume).
-        lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
-        lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
-        lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
+        lfs::core::Tensor _blend_peak;      // [N] running peak blend weight (scaled by _blend_peak_scale)
+        lfs::core::Tensor _step_blend_peak; // [N] largest blend weight of this step (backward)
+        lfs::core::Tensor _renders;         // [N] steps rendered since birth
+        lfs::core::Tensor _ooc_frozen_mask;
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise

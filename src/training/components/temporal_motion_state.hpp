@@ -348,6 +348,10 @@ namespace lfs::training {
                 visit(*tensor);
         }
 
+        [[nodiscard]] std::array<lfs::core::Tensor*, 4> row_tensor_views() noexcept {
+            return {&motion_, &gradient_, &first_, &second_};
+        }
+
     private:
         TemporalMotionState() = default;
         static constexpr size_t block_rows = 128;

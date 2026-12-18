@@ -39,6 +39,7 @@
 #include "progress.hpp"
 #include "project_snapshot_chapters.hpp"
 #include "strategies/istrategy.hpp"
+#include "training/out_of_core/ooc_coordinator.hpp"
 #include "training_cropbox_mask.hpp"
 #include "training_snapshot_service.hpp"
 #include <array>
@@ -1005,6 +1006,9 @@ namespace lfs::training {
         // Released once train() has built its loader, which then holds the decoders.
         std::future<std::unique_ptr<lfs::io::ImageDecoderWarmup>> image_decoder_warmup_;
         std::unique_ptr<IStrategy> strategy_;
+        std::unique_ptr<ooc::OutOfCoreCoordinator> ooc_coordinator_;
+        std::unique_ptr<ooc::WindowedCameraSampler> ooc_camera_sampler_;
+        bool ooc_needs_initial_window_ = false;
         // Hot-loop reads use params_ without locking. Active updates therefore
         // coalesce here and are installed only by the worker at safe boundaries.
         mutable std::mutex params_mutex_;
