@@ -235,6 +235,17 @@ TEST(OutOfCoreVisibilityContracts, WindowedSamplerResumeMortonPackingAndTransiti
         const auto first = static_cast<uint32_t>(camera_id * 3);
         return std::vector<uint32_t>{first, first + 1, first + 2};
     };
+    WindowedCameraSampler unlimited(poses, 1, 0, three, 0x4c46535f73616d70ULL, 5);
+    for (size_t step = 0; step < poses.size(); step += 5) {
+        const size_t window_id = unlimited.window_id_for_step(step);
+        size_t window_size = 1;
+        while (step + window_size < poses.size() &&
+               unlimited.window_id_for_step(step + window_size) == window_id)
+            ++window_size;
+        EXPECT_EQ(window_size, std::min<size_t>(5, poses.size() - step))
+            << "unlimited-budget window size=" << window_size << ", expected up to 5 cameras";
+    }
+
     WindowedCameraSampler packed(poses, 1, 10, three);
     std::vector<size_t> seen;
     const auto all = packed.next(poses.size());

@@ -19,7 +19,7 @@ namespace lfs::training::ooc {
         }
         uint32_t quant(float x) { return static_cast<uint32_t>(std::clamp((x + 1e6f) * 2.f, 0.f, 2097151.f)); }
     } // namespace
-    WindowedCameraSampler::WindowedCameraSampler(std::vector<CameraPose> c, float e, size_t b, VisibleBlocks visible_blocks, uint64_t s) : cameras_(std::move(c)), extent_(e), budget_(b), visible_blocks_(std::move(visible_blocks)), seed_(s) { build(); }
+    WindowedCameraSampler::WindowedCameraSampler(std::vector<CameraPose> c, float e, size_t b, VisibleBlocks visible_blocks, uint64_t s, size_t max_window_cameras) : cameras_(std::move(c)), extent_(e), budget_(b), max_window_cameras_(std::max<size_t>(1, max_window_cameras)), visible_blocks_(std::move(visible_blocks)), seed_(s) { build(); }
     void WindowedCameraSampler::build() {
         order_.resize(cameras_.size());
         std::iota(order_.begin(), order_.end(), 0);
@@ -32,7 +32,7 @@ namespace lfs::training::ooc {
             keys[i] ^= (rng() & 0xffu);
         }
         std::stable_sort(order_.begin(), order_.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
-        size_t target = std::max<size_t>(1, static_cast<size_t>(.85 * budget_));
+        const size_t target = budget_ > 0 ? std::max<size_t>(1, static_cast<size_t>(.85 * budget_)) : 0;
         std::vector<std::vector<uint32_t>> visible(cameras_.size());
         for (size_t i = 0; i < cameras_.size(); ++i) {
             visible[i] = visible_blocks_ ? visible_blocks_(i) : std::vector<uint32_t>{static_cast<uint32_t>(i)};
@@ -48,7 +48,8 @@ namespace lfs::training::ooc {
             size_t additional = 0;
             for (auto id : camera_blocks)
                 additional += !window_blocks.contains(id);
-            if (nwin && (nwin >= 16 || window_blocks.size() + additional > target)) {
+            if (nwin && (nwin >= max_window_cameras_ ||
+                         (budget_ > 0 && window_blocks.size() + additional > target))) {
                 offsets_.push_back(position);
                 window_blocks.clear();
                 nwin = 0;

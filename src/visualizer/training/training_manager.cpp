@@ -30,6 +30,7 @@
 #include "rendering/vulkan_external_tensor.hpp"
 #include "training/camera_training_notice.hpp"
 #include "training/control/command_api.hpp"
+#include "training/out_of_core/ooc_types.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
@@ -563,10 +564,14 @@ namespace lfs::vis {
 
         // Noise infill rows come on top of max_cap and are known only once the mesh is voxelized, so the reserve then
         // follows device memory, as without a cap.
-        const std::size_t configured_capacity =
+        std::size_t configured_capacity =
             params.optimization.max_cap > 0 && params.optimization.noise_infill_mesh.empty()
                 ? static_cast<std::size_t>(params.optimization.max_cap)
                 : 0;
+        if (params.optimization.out_of_core && configured_capacity > 0) {
+            configured_capacity = lfs::training::ooc::align_ooc_padded_capacity(
+                configured_capacity, params.optimization.ooc_block_capacity);
+        }
         const int sh_degree = params.optimization.sh_degree;
 
         // size the exportable block to live N (+ 1.5× headroom), not

@@ -1092,6 +1092,8 @@ namespace lfs::training {
             project_snapshot_payload_bindings_;
         std::optional<PreparedTrainingSnapshot>
             prepared_project_snapshot_;
+        std::optional<lfs::core::param::TrainingParameters>
+            prepared_project_checkpoint_params_;
         std::shared_ptr<ProjectSnapshotChapters>
             prestaged_project_chapters_;
         // Independent of coalesced explicit requests; reserved before the

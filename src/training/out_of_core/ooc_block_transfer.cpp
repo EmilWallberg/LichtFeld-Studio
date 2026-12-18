@@ -118,11 +118,13 @@ namespace lfs::training::ooc {
                     : allocate_vector(lfs::core::sh_swizzled_float_count(rows, rest),
                                       store.fp16_shn ? DataType::Float16 : DataType::Float32);
         if (store.shn_mode == ShNCodecMode::Q16)
-            b.shN_value_bounds = Tensor::zeros_direct({rows / 256, 2}, rows / 256, Device::CUDA);
+            b.shN_value_bounds = Tensor::zeros_direct({(rows / 256) * 2}, (rows / 256) * 2, Device::CUDA);
         b.scaling = allocate_rows(rows, 3, attr_type);
         b.rotation = allocate_rows(rows, 4, attr_type);
         b.opacity = allocate_rows(rows, 1, attr_type);
+        b.opacity.fill_(-100.0f);
         b.deleted = Tensor::zeros_direct({rows}, rows, Device::CUDA, DataType::Bool);
+        b.deleted.fill_(true);
         if (rows && opt.lazy_last_step().is_valid())
             b.shn_lazy_last_step = Tensor::zeros_direct({rows, 2}, rows, Device::CUDA, DataType::UInt8);
         if (rows && opt.geom_last_step().is_valid())
@@ -136,8 +138,10 @@ namespace lfs::training::ooc {
                 b.renders = allocate_vector(rows, DataType::Float32);
             if (mrnf->frozen_mask)
                 b.frozen_mask = allocate_vector(rows, DataType::Bool);
-            if (mrnf->free_mask && mrnf->free_mask->is_valid())
+            if (mrnf->free_mask && mrnf->free_mask->is_valid()) {
                 b.deleted = Tensor::zeros_direct({rows}, rows, Device::CUDA, DataType::Bool);
+                b.deleted.fill_(true);
+            }
             if (mrnf->densification_info && mrnf->densification_info->is_valid())
                 b.densification_info = allocate_aux_rows(*mrnf->densification_info, rows);
             if (mrnf->rendered_count && mrnf->rendered_count->is_valid())
@@ -367,6 +371,36 @@ namespace lfs::training::ooc {
                     return s;
             }
         }
+        const auto sync_err = cudaStreamSynchronize(stream);
+        if (sync_err != cudaSuccess)
+            return std::unexpected(cudaGetErrorString(sync_err));
+        for (size_t r = 0; r < c; ++r) {
+            if (!dst.free_mask[r])
+                continue;
+            dst.opacity[r] = -100.0f;
+            std::fill_n(dst.scaling.data() + r * 3, 3, -20.0f);
+            std::fill_n(dst.rotation.data() + r * 4, 4, 0.0f);
+            dst.rotation[r * 4] = 1.0f;
+        }
+        for (size_t r = 0; r < c; ++r) {
+            if (!dst.free_mask[r])
+                continue;
+            for (size_t g = 0; g < 6; ++g) {
+                auto& m = dst.moments[g];
+                const size_t cells = dst.moment_cells_per_row(g);
+                for (size_t cell = 0; cell < cells; ++cell) {
+                    const size_t index = dst.moment_index(g, r, cell);
+                    if (!m.exp_avg.empty())
+                        m.exp_avg[index] = 0.0f;
+                    if (!m.exp_avg_sq.empty())
+                        m.exp_avg_sq[index] = 0.0f;
+                    if (!m.joint16.empty())
+                        m.joint16[index] = 0;
+                    if (!m.joint8.empty())
+                        m.joint8[index] = 0;
+                }
+            }
+        }
         if (mrnf) {
             if (mrnf->refine_weight_max && mrnf->refine_weight_max->is_valid() &&
                 mrnf->refine_weight_max->numel() > 0 && dst.refine_weight_max.empty()) {
@@ -573,9 +607,17 @@ namespace lfs::training::ooc {
         return {};
     }
 
-    std::expected<void, std::string> copy_host_block_to_buffers(const StorageBlock& src, size_t dst_block,
+    std::expected<void, std::string> copy_host_block_to_buffers(StorageBlock& src, size_t dst_block,
                                                                 WorkingSetBuffers& dst, const GlobalGaussianStore& store, cudaStream_t stream) {
         const size_t c = src.capacity, rows = dst.means.shape()[0];
+        for (size_t r = 0; r < c; ++r) {
+            if (!src.free_mask[r])
+                continue;
+            src.opacity[r] = -100.0f;
+            std::fill_n(src.scaling.data() + r * 3, 3, -20.0f);
+            std::fill_n(src.rotation.data() + r * 4, 4, 0.0f);
+            src.rotation[r * 4] = 1.0f;
+        }
         const size_t row = dst_block * c;
         const size_t rest = rest_coeffs(store.sh_degree);
         auto fcopy = [&](const std::vector<float>& v, Tensor& t, size_t cells) -> std::expected<void, std::string> {

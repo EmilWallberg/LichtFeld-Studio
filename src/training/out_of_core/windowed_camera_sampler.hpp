@@ -14,7 +14,7 @@ namespace lfs::training::ooc {
     class WindowedCameraSampler {
     public:
         using VisibleBlocks = std::function<std::vector<uint32_t>(size_t)>;
-        WindowedCameraSampler(std::vector<CameraPose> cameras, float scene_extent, size_t budget, VisibleBlocks visible_blocks, uint64_t seed = 0x4c46535f73616d70ULL);
+        WindowedCameraSampler(std::vector<CameraPose> cameras, float scene_extent, size_t budget, VisibleBlocks visible_blocks, uint64_t seed = 0x4c46535f73616d70ULL, size_t max_window_cameras = 16);
         std::optional<std::vector<size_t>> next(size_t batch_size);
         void reset(std::optional<size_t> seed = std::nullopt);
         void skip(size_t count);
@@ -26,7 +26,7 @@ namespace lfs::training::ooc {
         void build();
         std::vector<CameraPose> cameras_;
         float extent_;
-        size_t budget_, cursor_ = 0, epoch_ = 0;
+        size_t budget_, max_window_cameras_, cursor_ = 0, epoch_ = 0;
         VisibleBlocks visible_blocks_;
         uint64_t seed_;
         std::vector<size_t> order_, offsets_;

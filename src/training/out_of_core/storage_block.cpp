@@ -15,6 +15,11 @@ namespace lfs::training::ooc {
         if (n == 0 || n % kCodecSubBlockSize || degree < 0 || degree > 3)
             throw std::invalid_argument("block capacity must be a positive multiple of 256 and SH degree nonnegative");
         moment_mode = modes[0];
+        std::fill(scaling.begin(), scaling.end(), -20.0f);
+        std::fill(rotation.begin(), rotation.end(), 0.0f);
+        for (size_t r = 0; r < n; ++r)
+            rotation[r * 4] = 1.0f;
+        std::fill(opacity.begin(), opacity.end(), -100.0f);
         const size_t sh_cells = shn_cells_per_row();
         const size_t sh_padded_cells = ((sh_cells + 3) / 4) * 4;
         if (shn == ShNCodecMode::Fp32)

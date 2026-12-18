@@ -125,7 +125,7 @@ namespace lfs::training::ooc {
             const ShNCodecMode shn_mode = data.shN_value_quantized() ? ShNCodecMode::Q16 : ShNCodecMode::Fp32;
             std::vector<size_t> permutation;
             store_.initialize_from_host_soa(host, data.get_max_sh_degree(),
-                                            std::max(kCodecSubBlockSize, ((config_.block_capacity + kCodecSubBlockSize - 1) / kCodecSubBlockSize) * kCodecSubBlockSize),
+                                            normalize_ooc_block_capacity(config_.block_capacity),
                                             shn_mode, modes, true, &permutation);
             store_.global_step_ = 0;
             store_.param_step_count = {};

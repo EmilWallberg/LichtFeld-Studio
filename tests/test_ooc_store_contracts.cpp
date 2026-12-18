@@ -25,6 +25,16 @@ namespace {
         return dir / text.substr(p, end - p) / ("block_" + std::string(6 - std::to_string(index).size(), '0') + std::to_string(index) + ".bin");
     }
 } // namespace
+TEST(OutOfCoreStoreContracts, BlockCapacityNormalizationAndPadding) {
+    EXPECT_EQ(normalize_ooc_block_capacity(0), 256);
+    EXPECT_EQ(normalize_ooc_block_capacity(257), 512);
+    EXPECT_EQ(normalize_ooc_block_capacity(4096), 4096);
+    EXPECT_EQ(align_ooc_padded_capacity(1000000, 4096), 1003520);
+    EXPECT_EQ(align_ooc_padded_capacity(1000, 0), 1024);
+    EXPECT_EQ(align_ooc_padded_capacity(1000, 257), 1024);
+    EXPECT_EQ(align_ooc_padded_capacity(0, 4096), 0);
+}
+
 TEST(OutOfCoreStoreContracts, AlignmentMonotonicIDsReuseAndSoftDelete) {
     EXPECT_THROW(StorageBlock(0, 255, 0), std::invalid_argument);
     GlobalGaussianStore s;
@@ -241,7 +251,7 @@ TEST(OutOfCoreStoreContracts, CheckpointHistoryAndCorruptionDiagnostics) {
     ASSERT_EQ(loaded->lr_history_.size(), 1);
     ASSERT_EQ(loaded->decay_history_.size(), 1);
     EXPECT_EQ(std::bit_cast<uint32_t>(loaded->lr_history_[0].lr_means), std::bit_cast<uint32_t>(s.lr_history_[0].lr_means));
-    EXPECT_EQ(std::bit_cast<uint32_t>(loaded->lr_history_[0].beta2), std::bit_cast<uint32_t>(s.lr_history_[0].beta2));
+    EXPECT_EQ(std::bit_cast<uint64_t>(loaded->lr_history_[0].beta2), std::bit_cast<uint64_t>(s.lr_history_[0].beta2));
     EXPECT_EQ(loaded->decay_history_[0].iter, s.decay_history_[0].iter);
     EXPECT_EQ(std::bit_cast<uint32_t>(loaded->decay_history_[0].covered_log_size_floor), std::bit_cast<uint32_t>(s.decay_history_[0].covered_log_size_floor));
     EXPECT_EQ(loaded->decay_history_[0].opacity_decay_rendered_only, s.decay_history_[0].opacity_decay_rendered_only);

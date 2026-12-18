@@ -4483,6 +4483,8 @@ namespace lfs::training {
                     const auto position = camera->cam_position().cpu().contiguous().to_vector();
                     ooc::CameraPose pose;
                     std::copy_n(position.begin(), std::min<size_t>(3, position.size()), pose.pos);
+                    const auto transform = camera->world_view_transform().cpu().contiguous().to_vector();
+                    std::copy_n(transform.begin() + 8, 3, pose.forward);
                     camera_poses.push_back(pose);
                 }
                 ooc_camera_sampler_ = std::make_unique<ooc::WindowedCameraSampler>(
@@ -4501,7 +4503,9 @@ namespace lfs::training {
                         frustum.is_pinhole_compatible =
                             camera->camera_model_type() == lfs::core::CameraModelType::PINHOLE;
                         return ooc_coordinator_->visible_blocks_for_camera(frustum);
-                    });
+                    },
+                    0x4c46535f73616d70ULL,
+                    params_.optimization.ooc_camera_window_size);
             }
             apply_frozen_ranges_to_optimizer(
                 splat,
@@ -5921,6 +5925,7 @@ namespace lfs::training {
 
     void Trainer::clear_prepared_project_request() {
         prepared_project_snapshot_.reset();
+        prepared_project_checkpoint_params_.reset();
         prepared_project_path_.clear();
         prepared_project_preview_png_.clear();
         prepared_project_iteration_ = 0;
@@ -6175,14 +6180,22 @@ namespace lfs::training {
             standalone = reserved->standalone;
         }
 
-        const auto checkpoint_params =
+        auto checkpoint_params =
             params_for_project_snapshot();
-        const std::array<cudaStream_t, 3>
-            mutating_streams{
-                training_stream_,
-                metrics_stream_,
-                callback_stream_,
-            };
+        std::filesystem::path ooc_snapshot_store;
+        if (ooc_coordinator_) {
+            const auto store_root = checkpoint_params.optimization.ooc_checkpoint_dir.empty()
+                                        ? checkpoint_params.dataset.output_path / "ooc_snapshots"
+                                        : lfs::core::utf8_to_path(checkpoint_params.optimization.ooc_checkpoint_dir);
+            ooc_snapshot_store = store_root / snapshot_uuid.to_string();
+            checkpoint_params.optimization.ooc_checkpoint_dir =
+                lfs::core::path_to_utf8(ooc_snapshot_store);
+        }
+        const std::array<cudaStream_t, 3> mutating_streams{
+            training_stream_,
+            metrics_stream_,
+            callback_stream_,
+        };
         const TrainingSnapshotCaptureRequest request{
             .iteration = capture_iteration,
             .snapshot_uuid = snapshot_uuid,
@@ -6193,9 +6206,7 @@ namespace lfs::training {
             .params = checkpoint_params,
             .bilateral_grid = bilateral_grid_.get(),
             .ppisp = ppisp_.get(),
-            .ppisp_controller_pool =
-                controller_pool_for_save(
-                    capture_iteration),
+            .ppisp_controller_pool = controller_pool_for_save(capture_iteration),
             .popspa_controller = popspa_controller_.is_initialized() ? &popspa_controller_ : nullptr,
             .popspa_optimizer = popspa_controller_.is_initialized() ? popspa_optimizer_.get() : nullptr,
             .calibration_correction = calibration_correction_.get(),
@@ -6237,6 +6248,7 @@ namespace lfs::training {
         }
         prepared_project_snapshot_.emplace(
             std::move(*prepared));
+        prepared_project_checkpoint_params_ = std::move(checkpoint_params);
         prepared_project_path_ = std::move(path);
         prepared_project_preview_png_ =
             std::move(preview_png);
@@ -6408,7 +6420,7 @@ namespace lfs::training {
             return;
         }
         auto checkpoint_params =
-            params_for_project_snapshot();
+            *prepared_project_checkpoint_params_;
         const std::array<cudaStream_t, 3>
             mutating_streams{
                 training_stream_,
@@ -6417,15 +6429,9 @@ namespace lfs::training {
             };
         const auto snapshot_uuid =
             prepared_project_snapshot_->snapshot_uuid();
-        std::filesystem::path ooc_snapshot_store;
-        if (ooc_coordinator_) {
-            const auto store_root = checkpoint_params.optimization.ooc_checkpoint_dir.empty()
-                                        ? checkpoint_params.dataset.output_path / "ooc_snapshots"
-                                        : lfs::core::utf8_to_path(checkpoint_params.optimization.ooc_checkpoint_dir);
-            ooc_snapshot_store = store_root / snapshot_uuid.to_string();
-            checkpoint_params.optimization.ooc_checkpoint_dir =
-                lfs::core::path_to_utf8(ooc_snapshot_store);
-        }
+        const auto ooc_snapshot_store =
+            ooc_coordinator_ ? lfs::core::utf8_to_path(checkpoint_params.optimization.ooc_checkpoint_dir)
+                             : std::filesystem::path{};
 
         if (chapters->snapshot_uuid !=
             snapshot_uuid) {
@@ -11866,6 +11872,24 @@ namespace lfs::training {
 
     EvalMetrics Trainer::evaluate_model(const int iteration, lfs::io::PipelinedImageLoader* image_loader,
                                         std::function<bool()> on_view_boundary) {
+        if (ooc_coordinator_) {
+            auto* mrnf = dynamic_cast<MRNF*>(strategy_.get());
+            auto row_views = mrnf->get_ooc_row_views();
+            std::expected<void, std::string> exported;
+            {
+                std::unique_lock render_lock(render_mutex_);
+                std::unique_lock model_lock(model_access_mutex_);
+                waitForModelReaders();
+                exported = ooc_coordinator_->export_full_model_to_gpu(
+                    iteration, strategy_->get_model(), strategy_->get_optimizer(), &row_views, training_stream_);
+            }
+            if (!exported) {
+                LOG_ERROR("Failed to materialize the full out-of-core model for evaluation: {}", exported.error());
+                return {};
+            }
+            // The next training step must select and install a budget-sized camera window again.
+            ooc_needs_initial_window_ = true;
+        }
         // The training cameras moved with the model; score the held-out views from where they fit it best. The fit works
         // on copies of the cameras, so only apply() and restore() need the viewer out.
         std::optional<RefittedCameraPoses> refit;

@@ -58,7 +58,7 @@ namespace lfs::training::ooc {
         const AdamOptimizer& opt, const MrnfRowViews* mrnf, cudaStream_t stream);
 
     std::expected<void, std::string> copy_host_block_to_buffers(
-        const StorageBlock& src, size_t dst_block_idx, WorkingSetBuffers& dst,
+        StorageBlock& src, size_t dst_block_idx, WorkingSetBuffers& dst,
         const GlobalGaussianStore& store, cudaStream_t stream);
 
     std::expected<void, std::string> copy_gpu_block_to_buffers(

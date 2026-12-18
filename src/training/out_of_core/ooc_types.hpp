@@ -15,6 +15,16 @@ namespace lfs::training::ooc {
     inline constexpr BlockId kInvalidBlockId = UINT32_MAX;
     inline constexpr size_t kCodecSubBlockSize = 256;
     inline constexpr size_t kDefaultBlockCapacity = 4096;
+    inline size_t normalize_ooc_block_capacity(size_t raw_block_capacity) {
+        const size_t capacity = std::max(raw_block_capacity, kCodecSubBlockSize);
+        return ((capacity + kCodecSubBlockSize - 1) / kCodecSubBlockSize) * kCodecSubBlockSize;
+    }
+    inline size_t align_ooc_padded_capacity(size_t capacity, size_t raw_block_capacity) {
+        if (capacity == 0)
+            return 0;
+        const size_t block_capacity = normalize_ooc_block_capacity(raw_block_capacity);
+        return ((capacity + block_capacity - 1) / block_capacity) * block_capacity;
+    }
     struct Aabb3f {
         float min[3]{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
         float max[3]{-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
